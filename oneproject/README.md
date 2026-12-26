@@ -156,3 +156,69 @@ Initial observations (single trials in the development environment):
 The next step is to choose between direct evaluation and caching based on
 measured computation cost and locality, then evaluate more realistic
 workloads. The kernel interface has not yet been built or live-tested.
+
+## Adaptive computation-on-demand runtime (0.3)
+
+ID 24 now has a separate adaptive userspace engine
+(`runtime/adaptive.{c,h}`). The original v0.2 cache remains unchanged as a
+baseline. The adaptive API provides validated scalar reads and range reads.
+
+- **Direct:** affine recipes require only a descriptor; no array/cache is
+  allocated. An insufficient cache budget or failed allocation also falls
+  back to deterministic evaluation.
+- **Dense:** when the complete logical array fits the budget, use indexed
+  blocks with a per-element validity bitmap; generate only touched elements.
+- **Sparse:** use four-way associative 64-element blocks with LRU replacement
+  and per-element validity. A cold read generates one value rather than an
+  entire 512-element tile.
+- **Bypass:** after a 4096-read window with fewer than 3.125% cache hits,
+  compute directly for 16384 reads, then probe the cache again.
+- **Hot:** a concentrated, sufficiently reusable sample can materialize a
+  contiguous hot window using spare budget. Retire it when fewer than half
+  the next 4096 reads hit that window.
+
+The policy is a heuristic based on recipe cost (mixing rounds) and observed
+locality, not a guarantee of globally optimal latency. All temporary and
+persistent requested allocations are bounded by the caller's budget,
+excluding malloc metadata. The hot window reserves spare budget rather than
+temporarily exceeding it. Unlike a swap device, immutable recipe values
+cannot be modified. The adaptive runtime is single-threaded; independent
+instances may run concurrently. The kernel module and affine ABI are
+unchanged and not yet live-tested.
+
+```sh
+make -C oneproject test
+make -C oneproject bench BENCH_COUNT=1048576 BENCH_ROUNDS=16 BENCH_PATTERN=phased
+make -C oneproject bench-matrix BENCH_TRIALS=3
+```
+
+The benchmark reports the original eager/cache/direct variants and the new
+adaptive variant. The phased trace alternates random-wide and hot-range
+access every 65536 reads. Adaptive uses `BENCH_TILES * 4096` bytes as its
+allocation budget (the original cache uses slightly more due to metadata).
+The new telemetry distinguishes cache hits, requested computed reads, all
+generated values (including hot-window materialization), evictions,
+bypass reads, transitions, allocation and final mode
+(0 direct, 1 sparse, 2 dense, 3 bypass, 4 hot).
+
+Three-trial median access times on the development host, 200000 reads per
+trial; checksum verified for each run:
+
+| Workload | v0.2 cache | v0.3 adaptive | Direct |
+| --- | ---: | ---: | ---: |
+| 128 MiB affine random | 75.349 ms | 1.321 ms | 0.467 ms |
+| 8 MiB mixed random, 16 rounds | 3925.046 ms | 13.118 ms | 9.500 ms |
+| 8 MiB mixed phased, 16 rounds | 2640.794 ms | 13.021 ms | 9.850 ms |
+| 8 MiB mixed hot, 16 rounds | 3.171 ms | 5.489 ms | 9.250 ms |
+| 8 MiB mixed sequential, 16 rounds | 10.173 ms | 10.681 ms | 10.867 ms |
+
+The adaptive affine path requested 176 bytes versus 1,052,768 bytes for the
+v0.2 tile cache on this 64-bit host. In the mixed random trace, generated
+values fell from 89,602,560 to 199,961. The hot and streaming traces expose
+remaining performance trade-offs: fixed caching or direct evaluation can
+still win. These are synthetic access-phase measurements under shared host
+load, not a universal speedup or results measured on the Ryzen 9800X3D.
+
+The original tests plus adaptive differential, budget, bounds, hot-window
+promotion/retirement, bypass recovery, and overflow checks passed. ASan
+and UBSan passed (leak detection disabled in the test environment).

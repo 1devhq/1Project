@@ -12,7 +12,7 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
-#include "../runtime/cache.h"
+#include "../runtime/adaptive.h"
 
 static double now(void)
 {
@@ -44,7 +44,7 @@ static __u64 index_at(__u64 i, __u64 count, int pattern, __u64 *state)
 	*state ^= *state << 13;
 	*state ^= *state >> 7;
 	*state ^= *state << 17;
-	if (pattern == 2 && count > 32768)
+	if ((pattern == 2 || (pattern == 3 && (i / 65536) % 2)) && count > 32768)
 		count = 32768;
 	return *state % count;
 }
@@ -53,6 +53,8 @@ int main(int argc, char **argv)
 {
 	struct oneproject_recipe r = {0, 123, 37};
 	struct op_cache *cache = NULL;
+	struct op_adaptive *adaptive = NULL;
+	struct op_adaptive_stats as = {0};
 	struct op_cache_stats stats = {0};
 	__u64 *dense = NULL, *mapped = MAP_FAILED;
 	__u64 requests, slots, i, index, v, sum = 0, expected = 0;
@@ -64,13 +66,14 @@ int main(int argc, char **argv)
 	struct rusage usage;
 
 	if (argc != 6 && argc != 7) {
-		fprintf(stderr, "usage: %s eager|cache|direct|kernel count reads cache_tiles sequential|random|hot [mix_rounds]\n", argv[0]);
+		fprintf(stderr, "usage: %s eager|cache|direct|kernel|adaptive count reads cache_tiles sequential|random|hot|phased [mix_rounds]\n", argv[0]);
 		return 2;
 	}
 	if (!strcmp(argv[1], "eager")) mode = 0;
 	else if (!strcmp(argv[1], "cache")) mode = 1;
 	else if (!strcmp(argv[1], "direct")) mode = 2;
 	else if (!strcmp(argv[1], "kernel")) mode = 3;
+	else if (!strcmp(argv[1], "adaptive")) mode = 4;
 	else return 2;
 	r.count = number(argv[2], ONEPROJECT_MAX_BYTES / sizeof(__u64));
 	requests = number(argv[3], 100000000ULL);
@@ -78,6 +81,7 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[5], "sequential")) pattern = 0;
 	else if (!strcmp(argv[5], "random")) pattern = 1;
 	else if (!strcmp(argv[5], "hot")) pattern = 2;
+	else if (!strcmp(argv[5], "phased")) pattern = 3;
 	else return 2;
 	if (argc == 7 && strcmp(argv[6], "0"))
 		rounds = number(argv[6], OP_MAX_ROUNDS);
@@ -98,6 +102,9 @@ int main(int argc, char **argv)
 	} else if (mode == 1) {
 		cache = op_cache_create_mixed(&r, slots, rounds);
 		if (!cache) { perror("cache"); goto out; }
+	} else if (mode == 4) {
+		adaptive = op_adaptive_create(&r, slots * 4096, rounds);
+		if (!adaptive) { perror("adaptive"); goto out; }
 	} else if (mode == 3) {
 		fd = open("/dev/oneproject-memory", O_RDWR | O_CLOEXEC);
 		if (fd < 0) { perror("device"); goto out; }
@@ -112,7 +119,9 @@ int main(int argc, char **argv)
 		else if (mode == 1) {
 			if (op_cache_read(cache, index, &v)) goto out;
 		} else if (mode == 2) v = op_compute(&r, index, rounds);
-		else v = mapped[index];
+		else if (mode == 4) {
+			if (op_adaptive_read(adaptive, index, &v)) goto out;
+		} else v = mapped[index];
 		sum += v;
 	}
 	finished = now();
@@ -136,11 +145,19 @@ int main(int argc, char **argv)
 			(unsigned long long)stats.evictions,
 			(unsigned long long)stats.generated_values);
 	}
+	if (adaptive) {
+		op_adaptive_get_stats(adaptive, &as);
+		printf(" allocated=%zu B budget=%zu B hits=%llu computed=%llu generated=%llu evictions=%llu bypass=%llu transitions=%llu mode=%d",
+			as.allocated_bytes, as.budget_bytes, (unsigned long long)as.hits,
+			(unsigned long long)as.computed, (unsigned long long)as.generated, (unsigned long long)as.evictions,
+			(unsigned long long)as.bypass_reads, (unsigned long long)as.transitions, as.mode);
+	}
 	puts("");
 	result = 0;
 out:
 	free(dense);
 	op_cache_destroy(cache);
+	op_adaptive_destroy(adaptive);
 	if (mapped != MAP_FAILED) munmap(mapped, bytes);
 	if (fd >= 0) close(fd);
 	return result;
