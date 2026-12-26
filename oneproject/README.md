@@ -105,3 +105,54 @@ Linux baseline. Require reproducible reports and opt-in experiments.
 - The kernel ABI is experimental, not stable.
 - AI assistance generated this initial design, source and tests from the
   project discussion. Human review is required before kernel loading.
+
+## Bounded computation cache and benchmark (0.2)
+
+The userspace runtime in `runtime/` implements an immutable logical array
+with a bounded, direct-mapped tile cache. A miss generates up to 512 u64
+values; collisions discard the old tile and regenerate it if accessed again.
+The cache is intentionally single-threaded. The fixed memory budget includes
+the tile storage and metadata; allocator overhead is additional. An optional
+nonlinear 1–64 round deterministic mixer models expensive recomputation.
+This is a synthetic workload, not a cryptographic primitive. The nonlinear
+recipe is userspace-only; the kernel module still implements the affine ABI.
+
+Compare dense eager allocation, bounded lazy caching, and direct evaluation
+using identical deterministic access traces and validated checksums:
+
+```sh
+make -C oneproject test
+make -C oneproject bench
+make -C oneproject bench BENCH_PATTERN=sequential
+make -C oneproject bench BENCH_COUNT=1048576 BENCH_READS=1000000 BENCH_PATTERN=hot BENCH_ROUNDS=16
+```
+
+The defaults are a 128 MiB logical array, 200,000 reads, 256 cache tiles,
+random access and zero mixing rounds. `hot` restricts access to the first
+32,768 values (or fewer if the array is smaller). Each mode runs in a fresh
+process; reports include setup time, access time, process peak RSS (KiB on
+Linux), checksum, and cache hit/miss/eviction/allocated-byte counts.
+RSS includes the executable and allocator and is not a precise measurement
+of kernel-owned memory. Use repeated trials on the same machine before
+drawing performance conclusions. The benchmark is synthetic, not an
+application speedup claim.
+
+For the existing opt-in module, after building and loading it in a disposable
+VM as described above, run `sudo make -C oneproject bench-kernel`.
+It accepts only `BENCH_ROUNDS=0`. No host module was loaded in these tests.
+
+Initial observations (single trials in the development environment):
+
+- 128 MiB affine random workload: dense data took 131,456 KiB peak RSS;
+  bounded caching took 1,408 KiB peak RSS (1,052,768 bytes allocated for
+  cache storage and metadata), but accesses were slower. Direct arithmetic
+  avoided the unnecessary storage and was fastest in the access phase.
+- 8 MiB nonlinear hot-set workload, one million reads, 16 mixing rounds:
+  the cache generated 32,768 values, had 999,936 hits and 64 misses,
+  and completed accesses in 6.5 ms vs 55.1 ms direct evaluation.
+  Eager allocation accessed in 3.2 ms but required 45.5 ms setup.
+  These are indicative single runs, not hardware-specific guarantees.
+
+The next step is to choose between direct evaluation and caching based on
+measured computation cost and locality, then evaluate more realistic
+workloads. The kernel interface has not yet been built or live-tested.
