@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
+  <title id="title">The 1Project</title>
+  <desc id="desc">A dark technical banner showing interconnected computing nodes.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#0b1019"/><stop offset="1" stop-color="#111d2a"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M40 0H0V40" fill="none" stroke="#90b8c7" stroke-opacity=".08"/>
+    </pattern>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#61f4c2"/><stop offset="1" stop-color="#4cb6fd"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="360" rx="18" fill="url(#bg)"/>
+  <rect width="1200" height="360" rx="18" fill="url(#grid)"/>
+  <path d="M48 54H113M48 54V119M1152 306H1087M1152 306V241" fill="none" stroke="#4e918f" stroke-width="2"/>
+  <g font-family="monospace">
+    <text x="75" y="100" fill="#60e8ca" font-size="16" letter-spacing="4">1DEV / EXPERIMENTAL COMPUTING</text>
+    <text x="70" y="195" fill="#edf5ff" font-size="70" font-weight="700" letter-spacing="-4">The <tspan fill="url(#accent)">1Project</tspan></text>
+    <text x="76" y="245" fill="#b6c6d6" font-size="19">A new model of computation, built on Linux.</text>
+    <text x="76" y="292" fill="#70869a" font-size="13" letter-spacing="2">RESEARCH • KERNEL • RUNTIME • CPU / GPU</text>
+  </g>
+  <g fill="none" stroke="#4cb6fd" stroke-opacity=".45" stroke-width="2">
+    <path d="M970 180L833 82M970 180L1088 70M970 180L1131 176M970 180L1090 286M970 180L829 286M970 180L781 176"/>
+    <path d="M833 82L781 176L829 286M1088 70L1131 176L1090 286" stroke-dasharray="5 8"/>
+  </g>
+  <g fill="#162d39" stroke="#62e7cd" stroke-width="2">
+    <rect x="944" y="154" width="52" height="52" rx="9" fill="#173a3d"/>
+    <rect x="820" y="69" width="26" height="26" rx="4"/>
+    <rect x="1075" y="57" width="26" height="26" rx="4"/>
+    <rect x="1118" y="163" width="26" height="26" rx="4"/>
+    <rect x="1077" y="273" width="26" height="26" rx="4"/>
+    <rect x="816" y="273" width="26" height="26" rx="4"/>
+    <rect x="768" y="163" width="26" height="26" rx="4"/>
+  </g>
+  <path d="M958 180H982M970 168V192" stroke="#a0ffea" stroke-width="3" stroke-linecap="round"/>
+</svg>
