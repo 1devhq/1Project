@@ -111,3 +111,6 @@ $(BUILD)/kernel_v5_bench: bench/kernel_v5_bench.c include/recipe.h include/recip
 .PHONY: bench-kernel-v5
 bench-kernel-v5: $(BUILD)/kernel_v5_bench
 	$(BUILD)/kernel_v5_bench
+
+$(BUILD)/kernel_v53_bench: bench/kernel_v53_bench.c include/recipe.h include/recipe_v5.h runtime/cache.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<

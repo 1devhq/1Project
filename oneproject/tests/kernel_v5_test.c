@@ -199,8 +199,39 @@ static void budget_test(size_t ps)
 	puts("kernel aggregate mapping budget and release: PASS");
 }
 
+/* Requires prepopulate=1 prepopulate_fail_after=3, 128 MiB limit.
+ * A maximum-size lazy reservation afterward proves mmap failures released
+ * all aggregate accounting, rather than just returning ENOMEM repeatedly.
+ */
+static void prepop_failure_test(void)
+{
+	long page_size = sysconf(_SC_PAGESIZE);
+	assert(page_size > 0);
+	size_t ps = (size_t)page_size;
+	int fd = open("/dev/oneproject-memory", O_RDWR | O_CLOEXEC);
+	struct oneproject_recipe_v5 cfg = {{ONEPROJECT_MAX_BYTES / 8, 5, 17}, 0, 0};
+
+	assert(fd >= 0 && ps > 0);
+	assert(ioctl(fd, ONEPROJECT_SET_RECIPE_V5, &cfg) == 0);
+	for (int i = 0; i < 16; i++)
+		assert(mmap(NULL, ps*8, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED &&
+		       errno == ENOMEM);
+	void *p = mmap(NULL, ONEPROJECT_MAX_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+	assert(p != MAP_FAILED);
+	assert(munmap(p, ONEPROJECT_MAX_BYTES) == 0);
+	p = mmap(NULL, ps, PROT_READ, MAP_SHARED, fd, 0);
+	assert(p != MAP_FAILED);
+	assert(((volatile __u64 *)p)[0] == 5);
+	assert(munmap(p, ps) == 0 && close(fd) == 0);
+	puts("kernel prepopulation partial failure and reservation rollback: PASS");
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && !strcmp(argv[1], "--prepop-failure")) {
+		prepop_failure_test();
+		return 0;
+	}
 	oracle_test();
 	if (argc == 2 && !strcmp(argv[1], "--oracle-only"))
 		return 0;
@@ -241,5 +272,5 @@ int main(int argc, char **argv)
 	batch_boundary_test((size_t)ps);
 	directory_test((size_t)ps);
 	alarm(0);
-	puts("kernel v0.5.2 integration: PASS");
+	puts("kernel v0.5.3 integration: PASS");
 }

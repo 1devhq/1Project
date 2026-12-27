@@ -486,3 +486,69 @@ Development-host userspace correctness and harness compilation pass.
 Matching kernel headers are unavailable in this environment: v0.5.2
 kernel compilation, live correctness, timings and stress are not yet
 verified. Do not load this experimental build on a daily-use kernel.
+
+
+### ID24 v0.5.3 — opt-in zero-demand-fault mappings
+
+Live v0.5.2 validation passed all three modes and 100 stress cycles.
+On a 128 MiB sequential affine trace the instrumented fault-handler count
+fell from 391 to 52. The direct-directory-only random median was
+25.551 ms versus 28.292 ms legacy and 26.378 ms full adaptive.
+These are measured guest results, not bare-metal or statistical guarantees.
+
+The new prepopulate=1 load-time parameter creates complete read-only
+eligible mappings during mmap instead of servicing demand faults.
+It uses vm_insert_pages() in batches of 64 to amortize PTE locking.
+The unpublished mapping can install direct-directory entries without
+atomic read-modify-write operations; release publication and retained
+backing references preserve normal lifetime behavior. It uses the
+same GFP_KERNEL_ACCOUNT allocation policy, not an unaccounted page
+pool. Linux's bulk page allocator falls back to single-page allocation
+when memory cgroup accounting is active, so this release does not
+bypass accounting to obtain higher throughput.
+
+prepopulate defaults to off. prepopulate_limit_mib defaults to 128,
+clamped at 1024; larger or non-readable mappings remain lazy.
+Applications can request just the known working-set range using the
+existing mmap length/offset API. Complete eager mapping requires physical
+backing for all mapped pages, even if never read; it is not better than
+lazy mapping for a sparse unknown access pattern. The zero-fault claim
+is for the ID24 handler on fresh eligible mappings before PTE invalidation,
+not all CPU/TLB/OS faults or permanent zero faults after mprotect/fork/
+reclamation. The fallback remains available. The 1 GiB aggregate logical
+reservation and read-only/zero-tail guarantees remain.
+
+Partial mmap failure handling follows the target mm/vma.c error path:
+it zaps partially installed PTEs and invokes the mapping close callback
+to release backing and reservation, then frees the VMA. The VM-only
+prepopulate_fail_after=3 load option intentionally fails after three
+installed PTEs on larger eligible mappings. The test performs sixteen
+failures then reserves the entire 1 GiB as a lazy mapping to detect a
+reservation leak. The failure option must remain zero outside this test.
+
+From host:
+
+    make -C oneproject test
+    make -C oneproject module LLVM=1
+    make -C oneproject .build/kernel_v53_bench
+    vng -r --cpus 8 --memory 8G
+
+Inside a fresh VM, from repo root:
+
+    sudo python3 oneproject/bench/validate_v53.py --trials 5 --stress 100
+    sudo dmesg | grep -iE 'BUG:|Oops:|panic|WARNING:|use-after-free|corruption|KASAN|oneproject'
+
+The runner alternates the previous lazy policy and explicit prepopulation,
+compares init, read, and their per-run sum (unmap and oracle excluded), tests
+full and explicitly windowed sequential mappings and random mappings,
+then separately validates that profiled fresh reads required exactly zero
+ID24 handler calls and the expected number of installed pages. It tests
+injected partial mmap failure and repeats 100 load/test/unload cycles.
+The window and full mappings are different memory contracts; compare like
+with like for performance claims. The zero-fault gate does not require
+a speed win; the uninstrumented total median reveals whether shifting
+work to mmap actually improved end-to-end cost.
+
+All userspace tests and new harness compilation pass locally. Kernel
+compilation, partial-failure cleanup, zero-fault gate, and performance
+are unverified until run on matching kernel in a disposable VM.

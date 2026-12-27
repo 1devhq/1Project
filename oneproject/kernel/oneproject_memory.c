@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Experimental computation-on-demand memory; read-only fixed u64 recipes (ID24 v0.5.2).
+ * Experimental computation-on-demand memory; read-only fixed u64 recipes (ID24 v0.5.3).
  * No changes to the normal kernel allocators, scheduler, or existing file ABI.
  */
 #include <linux/atomic.h>
@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/sched.h>
 #include <linux/string.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
@@ -33,6 +34,17 @@ static unsigned int batch_pages = 8;
 module_param(batch_pages, uint, 0444);
 MODULE_PARM_DESC(batch_pages, "Maximum sequential fault batch (1-8, clamped)");
 
+static bool prepopulate;
+module_param(prepopulate, bool, 0444);
+MODULE_PARM_DESC(prepopulate, "Opt-in install complete eligible mappings at mmap time");
+static unsigned int prepopulate_limit_mib = 128;
+module_param(prepopulate_limit_mib, uint, 0444);
+MODULE_PARM_DESC(prepopulate_limit_mib, "Maximum mapping size eligible for prepopulation (MiB, <=1024)");
+static unsigned int prepopulate_fail_after;
+module_param(prepopulate_fail_after, uint, 0444);
+MODULE_PARM_DESC(prepopulate_fail_after, "VM test only: fail eligible mmap after this many PTEs (0 disables)");
+
+#define OP_PREPOP_BATCH 64
 #define OP_LEAF_SHIFT 9
 #define OP_LEAF_SLOTS (1UL << OP_LEAF_SHIFT)
 #define OP_BATCH_MAX 8
@@ -41,14 +53,15 @@ struct op_leaf {
 	struct page *pages[OP_LEAF_SLOTS];
 };
 
-enum op_stage { OP_LOOKUP, OP_ALLOC, OP_FILL, OP_PUBLISH, OP_PTE, OP_TOTAL, OP_STAGES };
+enum op_stage { OP_LOOKUP, OP_ALLOC, OP_FILL, OP_PUBLISH, OP_PTE, OP_TOTAL, OP_PREPOP, OP_STAGES };
 static const char * const op_stage_names[OP_STAGES] = {
-	"lookup", "allocation", "evaluation", "publication", "pte", "fault"
+	"lookup", "allocation", "evaluation", "publication", "pte", "fault", "prepopulate"
 };
 static atomic64_t op_stage_calls[OP_STAGES];
 static atomic64_t op_stage_ns[OP_STAGES];
 static atomic64_t op_generated, op_reused, op_races, op_prefetched;
 static atomic64_t op_batch_candidates, op_batch_faults;
+static atomic64_t op_prepop_pages, op_prepop_mappings;
 
 static inline u64 op_clock(void)
 {
@@ -68,13 +81,15 @@ static int op_stats_get(char *buffer, const struct kernel_param *kp)
 	int n = 0, i;
 
 	n += scnprintf(buffer + n, PAGE_SIZE - n,
-		       "generated=%lld reused=%lld races=%lld prefetched=%lld batch_candidates=%lld batch_faults=%lld\n",
+		       "generated=%lld reused=%lld races=%lld prefetched=%lld batch_candidates=%lld batch_faults=%lld prepop_pages=%lld prepop_mappings=%lld\n",
 		       (long long)atomic64_read(&op_generated),
 		       (long long)atomic64_read(&op_reused),
 		       (long long)atomic64_read(&op_races),
 		       (long long)atomic64_read(&op_prefetched),
 		       (long long)atomic64_read(&op_batch_candidates),
-		       (long long)atomic64_read(&op_batch_faults));
+		       (long long)atomic64_read(&op_batch_faults),
+		       (long long)atomic64_read(&op_prepop_pages),
+		       (long long)atomic64_read(&op_prepop_mappings));
 	for (i = 0; i < OP_STAGES; i++)
 		n += scnprintf(buffer + n, PAGE_SIZE - n, "%s calls=%lld ns=%lld\n",
 			       op_stage_names[i],
@@ -306,6 +321,53 @@ static struct page *op_backing(struct op_mapping *m, unsigned long index)
 	return page;
 }
 
+/* Unpublished mapping: no competing faults can access these slots. Keep the
+ * previous v0.5.2 demand helper unchanged for the baseline and fallback.
+ */
+static struct page *op_backing_eager(struct op_mapping *m, unsigned long index)
+{
+	const __u64 per_page = PAGE_SIZE / sizeof(__u64);
+	unsigned long relative = index - m->first_page;
+	unsigned long bucket = relative >> OP_LEAF_SHIFT;
+	struct op_leaf *leaf;
+	struct page *page;
+	__u64 filled;
+	void *data;
+	u64 t;
+
+	if (!m->directory)
+		return op_backing(m, index);
+	t = op_clock();
+	leaf = m->directory[bucket];
+	if (!leaf) {
+		leaf = kzalloc(sizeof(*leaf), GFP_KERNEL_ACCOUNT);
+		if (!leaf) {
+			op_measure(OP_LOOKUP, t);
+			return NULL;
+		}
+		smp_store_release(&m->directory[bucket], leaf);
+	}
+	op_measure(OP_LOOKUP, t);
+	t = op_clock();
+	page = alloc_page(GFP_KERNEL_ACCOUNT);
+	op_measure(OP_ALLOC, t);
+	if (!page)
+		return NULL;
+	t = op_clock();
+	data = kmap_local_page(page);
+	filled = oneproject_fill_v5(&m->config.recipe, (__u64)index * per_page,
+				    data, per_page, m->config.rounds);
+	memset((__u64 *)data + filled, 0, PAGE_SIZE - filled * sizeof(__u64));
+	kunmap_local(data);
+	op_measure(OP_FILL, t);
+	t = op_clock();
+	smp_store_release(&leaf->pages[relative & (OP_LEAF_SLOTS - 1)], page);
+	op_measure(OP_PUBLISH, t);
+	if (profile)
+		atomic64_inc(&op_generated);
+	return page;
+}
+
 /* A consecutive fault stream is evidence of locality, not of individual
  * loads. Bound speculative work to this VMA and this mapping. Random
  * accesses and expensive recipes stay demand-only.
@@ -436,6 +498,57 @@ static long op_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	return 0;
 }
 
+/* Called with mmap write lock, before the mapping is returned to userspace.
+ * vm_insert_pages() gives each PTE its own ref and batches page-table
+ * locking. The mapping retains backing refs for fork or later re-faults.
+ * On error, the target kernel's mmap error path zaps the partial VMA,
+ * calls op_vma_close(), and then releases the VMA (mm/vma.c).
+ */
+static int op_prepopulate(struct op_mapping *m, struct vm_area_struct *vma)
+{
+	struct page *batch[OP_PREPOP_BATCH];
+	unsigned long done = 0, n, remain, i;
+	u64 start = op_clock(), t;
+	int ret = 0;
+
+	while (done < m->nr_pages) {
+		n = min_t(unsigned long, OP_PREPOP_BATCH, m->nr_pages - done);
+		if (prepopulate_fail_after) {
+			if (done >= prepopulate_fail_after) {
+				ret = -ENOMEM;
+				break;
+			}
+			n = min_t(unsigned long, n, prepopulate_fail_after - done);
+		}
+		for (i = 0; i < n; i++) {
+			batch[i] = op_backing_eager(m, m->first_page + done + i);
+			if (!batch[i]) {
+				ret = -ENOMEM;
+				goto out;
+			}
+		}
+		remain = n;
+		t = op_clock();
+		ret = vm_insert_pages(vma, vma->vm_start + done * PAGE_SIZE,
+				      batch, &remain);
+		op_measure(OP_PTE, t);
+		if (profile)
+			atomic64_add(n - remain, &op_prepop_pages);
+		if (ret || remain) {
+			if (!ret)
+				ret = -EFAULT;
+			break;
+		}
+		done += n;
+		cond_resched();
+	}
+out:
+	if (!ret && profile)
+		atomic64_inc(&op_prepop_mappings);
+	op_measure(OP_PREPOP, start);
+	return ret;
+}
+
 static int op_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct op_file *f = file->private_data;
@@ -481,6 +594,9 @@ static int op_mmap(struct file *file, struct vm_area_struct *vma)
 	vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
 	vma->vm_ops = &op_vm_ops;
 	vma->vm_private_data = m;
+	if (prepopulate && (vma->vm_flags & VM_READ) &&
+	    m->reserved_bytes <= ((u64)min(prepopulate_limit_mib, 1024U) << 20))
+		return op_prepopulate(m, vma);
 	return 0;
 }
 
@@ -504,6 +620,6 @@ static struct miscdevice op_device = {
 
 module_misc_device(op_device);
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.5.2");
-MODULE_DESCRIPTION("The 1Project ID24 v0.5.2 experimental computation-on-demand memory");
+MODULE_VERSION("0.5.3");
+MODULE_DESCRIPTION("The 1Project ID24 v0.5.3 experimental computation-on-demand memory");
 

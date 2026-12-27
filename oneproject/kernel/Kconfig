@@ -5,7 +5,8 @@ config ONEPROJECT_ID24
 	default n
 	help
 	  Build the opt-in read-only deterministic recipe device with the
-	  ID24 v0.5.2 bounded shared pages and adaptive fault batching.
+	  ID24 v0.5.3 bounded shared pages, adaptive fault batching,
+	  and opt-in mapping prepopulation.
 	  This does not replace normal virtual memory or intercept other
 	  processes' memory accesses.
 	  Access is restricted by the device's root-only permissions.
