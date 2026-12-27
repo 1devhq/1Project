@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set -euo pipefail
 profile=${1:-}
-case "$profile" in kasan|kcsan) ;; *) echo "Usage: bash $0 kasan|kcsan [--build-only]" >&2; exit 2;; esac
+case "$profile" in kasan|kcsan|native) ;; *) echo "Usage: bash $0 kasan|kcsan|native [--build-only]" >&2; exit 2;; esac
 case "${2:-}" in ""|--build-only) ;; *) exit 2;; esac
 if (( EUID == 0 )); then echo "Build as your normal host user, not root." >&2; exit 2; fi
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -29,21 +29,33 @@ common=(MODULES MODULE_UNLOAD DEBUG_KERNEL DEBUG_FS IKCONFIG IKCONFIG_PROC
     PCI VIRTIO VIRTIO_PCI VIRTIO_MMIO VIRTIO_MMIO_CMDLINE_DEVICES
     VIRTIO_CONSOLE VIRTIO_BLK VIRTIO_NET SCSI BLK_DEV_SD SCSI_VIRTIO
     FUSE_FS VIRTIO_FS NET_9P NET_9P_VIRTIO 9P_FS
-    VSOCKETS VIRTIO_VSOCKETS SERIAL_8250 SERIAL_8250_CONSOLE)
+    VSOCKETS VIRTIO_VSOCKETS SERIAL_8250 SERIAL_8250_CONSOLE
+    SWAP ZSWAP ZSWAP_DEFAULT_ON ZSWAP_COMPRESSOR_DEFAULT_ID24 CRYPTO_ID24 BLK_DEV_RAM)
 for sym in "${common[@]}"; do "${cfg[@]}" --enable "$sym"; done
+for compressor in DEFLATE LZO 842 LZ4 LZ4HC ZSTD; do
+    "${cfg[@]}" --disable "ZSWAP_COMPRESSOR_DEFAULT_$compressor"
+done
+"${cfg[@]}" --enable ZSWAP_COMPRESSOR_DEFAULT_ID24
+"${cfg[@]}" --set-val BLK_DEV_RAM_COUNT 1 --set-val BLK_DEV_RAM_SIZE 262144
 "${cfg[@]}" --disable LOCALVERSION_AUTO --set-str LOCALVERSION "-id24-$profile"
 "${cfg[@]}" --disable KASAN --disable KCSAN --disable DEBUG_KMEMLEAK
 if [[ "$profile" == kasan ]]; then
     "${cfg[@]}" --enable KASAN --enable KASAN_GENERIC --enable KASAN_OUTLINE \
         --enable DEBUG_KMEMLEAK --disable DEBUG_KMEMLEAK_DEFAULT_OFF
     required=(KASAN KASAN_GENERIC DEBUG_KMEMLEAK)
-else
+elif [[ "$profile" == kcsan ]]; then
     "${cfg[@]}" --enable KCSAN --enable KCSAN_STRICT
     required=(KCSAN KCSAN_STRICT)
+else
+    "${cfg[@]}" --disable PROVE_LOCKING --disable DEBUG_LOCK_ALLOC \
+        --disable LOCKDEP --disable DEBUG_ATOMIC_SLEEP --disable DEBUG_LIST --disable DEBUG_VM
+    required=()
 fi
 "${kmake[@]}" olddefconfig
-for sym in "${required[@]}" MODULES MODULE_UNLOAD IKCONFIG_PROC PROVE_LOCKING \
-    LOCKDEP DEBUG_FS MEMCG PSI VIRTIO_FS 9P_FS VIRTIO_MMIO VIRTIO_PCI; do
+if [[ "$profile" != native ]]; then required+=(PROVE_LOCKING LOCKDEP); fi
+for sym in "${required[@]}" MODULES MODULE_UNLOAD IKCONFIG_PROC \
+    DEBUG_FS MEMCG PSI VIRTIO_FS 9P_FS VIRTIO_MMIO VIRTIO_PCI \
+    ZSWAP ZSWAP_DEFAULT_ON ZSWAP_COMPRESSOR_DEFAULT_ID24 CRYPTO_ID24 BLK_DEV_RAM; do
     grep -qx "CONFIG_$sym=y" "$out/.config" || { echo "Required config unavailable: $sym" >&2; exit 1; }
 done
 "${kmake[@]}" -j"$jobs" bzImage modules
@@ -53,17 +65,22 @@ cp "$root/oneproject/kernel/"{Makefile,oneproject_memory.c} "$out/id24/kernel/"
 cp "$root/oneproject/include/"*.h "$out/id24/include/"
 "${kmake[@]}" M="$out/id24/kernel" -j"$jobs" modules
 # Confirm the driver itself was instrumented, not only the guest kernel.
-symbols=$(llvm-nm -u "$out/id24/kernel/oneproject_memory.ko")
-prefix=__asan_
-if [[ "$profile" == kcsan ]]; then prefix=__tsan_; fi
-grep -q "$prefix" <<<"$symbols" || { echo "Module sanitizer symbols absent: $prefix" >&2; exit 1; }
-make -C "$root/oneproject" test .build/kernel_debug_stress
+if [[ "$profile" != native ]]; then
+    symbols=$(llvm-nm -u "$out/id24/kernel/oneproject_memory.ko")
+    prefix=__asan_
+    if [[ "$profile" == kcsan ]]; then prefix=__tsan_; fi
+    grep -q "$prefix" <<<"$symbols" || { echo "Module sanitizer symbols absent: $prefix" >&2; exit 1; }
+fi
+make -C "$root/oneproject" test test-id24-codec .build/kernel_debug_stress .build/id24_native_test
 echo "Guest command (run inside the VM):"
-printf 'sudo python3 oneproject/bench/validate_debug.py --profile %q --module %q\n' \
-    "$profile" "$out/id24/kernel/oneproject_memory.ko"
+echo "sudo python3 oneproject/bench/validate_native.py"
+if [[ "$profile" != native ]]; then
+    printf 'sudo python3 oneproject/bench/validate_debug.py --profile %q --module %q\n' \
+        "$profile" "$out/id24/kernel/oneproject_memory.ko"
+fi
 if [[ "${2:-}" == --build-only ]]; then exit 0; fi
 cd "$root"
-args="log_buf_len=16M panic_on_warn=0 oops=panic panic=0"
+args="log_buf_len=16M panic_on_warn=0 oops=panic panic=0 id24.profile=1"
 if [[ "$profile" == kasan ]]; then args+=" kasan_multi_shot kmemleak=on"; fi
 # No host filesystem writes, bootloader changes, device passthrough or module install.
 exec vng -r "$out" --cpus 8 --memory 8G --cwd "$root" --append "$args"

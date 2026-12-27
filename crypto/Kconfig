@@ -1069,6 +1069,16 @@ config CRYPTO_842
 
 	  See https://github.com/plauth/lib842 for further information.
 
+config CRYPTO_ID24
+	tristate "The 1Project ID24 lossless memory compression"
+	select CRYPTO_ALGAPI
+	select CRYPTO_ACOMP2
+	select CRYPTO_LZ4
+	help
+	  Encode exact 64-bit arithmetic sequences as compact recipes and
+	  use LZ4 for other compressible inputs. Incompressible input is
+	  rejected so callers can retain the original data losslessly.
+
 config CRYPTO_LZ4
 	tristate "LZ4"
 	select CRYPTO_ALGAPI

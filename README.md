@@ -67,7 +67,7 @@ semantics merely through kernel changes.
 |---|---|
 | Upstream baseline | Linux v7.4 pinned on research branch |
 | Research architecture | Initial specification |
-| ID 24 affine memory recipe | Initial prototype; userspace reference test passed |
+| ID 24 computation-on-demand memory | Recipe device VM-validated; automatic lossless zswap codec implemented, native VM validation pending |
 | Kernel module and VM integration | Pending build and validation |
 | Other research subsystems | Proposed |
 | GPU / SatenFoid execution | Proposed; no compatibility or speedup claimed |

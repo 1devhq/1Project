@@ -24,9 +24,13 @@ Linux submission. Only a human reviewer may certify a DCO sign-off.
 | 24 | Computation-on-Demand Memory | Read-only affine recipe page generation — prototype here |
 | 25 | SatenFoid Encoded Heterogeneous Execution | Versioned executable encoding, CPU reference interpreter, then GPU-resident interpreter and fused kernels |
 
-The ID 24 experiment is implemented as an opt-in kernel module, not a
-replacement memory manager. All other entries remain research work, not
-implemented features. SatenFoid's actual encoding format and integration are
+ID24 now has two distinct experimental implementations: the original
+opt-in recipe mapping device and the automatic lossless ID24 zswap codec.
+The latter is the default compressor for newly configured kernels in this
+fork, and handles ordinary application swap pages without a custom ABI.
+It does not replace general allocation, address translation or resident
+memory access. All other entries remain research work, not implemented
+features. SatenFoid's actual encoding format and integration are
 future work; no existing SatenFoid compatibility is claimed.
 
 ## First experiment: computation-on-demand memory
@@ -619,3 +623,56 @@ validation is a failure, not a pass. Do not load these builds on the host.
 The standalone userspace harness has been compiled and its Python/shell
 syntax checked; debug kernel builds and live qualification remain
 unverified until the two VM runs are completed.
+
+### ID24 automatic native memory path — lossless codec (experimental)
+
+This is an additive change to the normal Linux memory reclaim path, not a
+replacement for arbitrary resident RAM. New kernel configurations enable
+zswap by default when swap is supported and select the built-in ID24
+crypto compressor. Explicit prior configuration choices remain possible.
+
+* Exact affine 64-bit sequences, including constants and unsigned wrap,
+  are encoded as 21-byte descriptors (tag, length, base, stride). Every
+  word is checked before accepting a recipe; there is no approximation.
+* Other compressible pages use standard lossless LZ4 with a format tag.
+* Incompressible input returns a compression failure to zswap. Existing
+  kernel zswap handling retains the uncompressed page where permitted or
+  falls back to the ordinary reclaim/swap path. No bytes are discarded.
+* Normal resident pages and application mmap/malloc semantics are unchanged.
+  No speedup is promised for a workload that never reclaims anonymous RAM.
+
+The codec is internal, native-endian, and not a persistent storage format.
+Its LZ4 tag consumes one byte and exact detection incurs a small scan on
+candidates; measure end-to-end cost before treating it as an improvement.
+Optional counters (id24.profile=1) are intended for validation, not timing.
+
+From the full host checkout, build and boot a non-sanitized native VM:
+
+    JOBS=14 bash oneproject/bench/build_debug_vm.sh native
+
+Inside this fresh VM:
+
+    cat /sys/module/zswap/parameters/compressor
+    sudo python3 oneproject/bench/validate_native.py
+
+The test requires default ID24 selection, read-only VM root, and an
+unused guest RAM disk at /dev/ram0; it refuses to run on a normal host.
+It creates temporary guest-only swap, faults standard anonymous mappings,
+requests normal pageout using MADV_PAGEOUT, verifies every byte after
+access, checks that affine/LZ4/incompressible codec counters advanced,
+then disables swap. It does not open or load the old ID24 device. The
+same test can be run independently in newly rebuilt KASAN and KCSAN VMs
+before their original device stress suite. Do not run against a host disk.
+
+A regular application's data uses this path only when Linux actually
+swaps pages (a configured swap backend is required). The old mapping
+device keeps its original ABI and remains separately opt-in. For A/B
+experiments in a fresh VM use zswap.compressor=lz4 or zswap.enabled=0
+on the kernel command line; the latter restores the normal non-zswap
+path. These options do not change installed host settings.
+
+Local validation: 6,000 differential codec cases, malformed-input
+bounds checks, and userspace integration harness compilation pass.
+Userspace ASan (leak checking unavailable under the local execution
+environment) and UBSan passed the codec cases. Full kernel compilation,
+transparent live pageout and kernel sanitizer tests remain unverified. No production or bare-metal deployment is claimed.

@@ -22,6 +22,7 @@ menuconfig SWAP
 config ZSWAP
 	bool "Compressed cache for swap pages"
 	depends on SWAP
+	default y
 	select CRYPTO
 	select ZSMALLOC
 	help
@@ -35,6 +36,7 @@ config ZSWAP
 config ZSWAP_DEFAULT_ON
 	bool "Enable the compressed cache for swap pages by default"
 	depends on ZSWAP
+	default y
 	help
 	  If selected, the compressed cache for swap pages will be enabled
 	  at boot, otherwise it will be disabled.
@@ -59,7 +61,7 @@ config ZSWAP_SHRINKER_DEFAULT_ON
 choice
 	prompt "Default compressor"
 	depends on ZSWAP
-	default ZSWAP_COMPRESSOR_DEFAULT_LZO
+	default ZSWAP_COMPRESSOR_DEFAULT_ID24
 	help
 	  Selects the default compression algorithm for the compressed cache
 	  for swap pages.
@@ -69,10 +71,17 @@ choice
 	  available at the following LWN page:
 	  https://lwn.net/Articles/751795/
 
-	  If in doubt, select 'LZO'.
+	  The 1Project default is ID24 (exact recipes with LZ4 fallback).
 
 	  The selection made here can be overridden by using the kernel
 	  command line 'zswap.compressor=' option.
+
+config ZSWAP_COMPRESSOR_DEFAULT_ID24
+	bool "ID24 (exact recipes + LZ4)"
+	select CRYPTO_ID24
+	help
+	  Recognize lossless arithmetic recipes in ordinary swap pages.
+	  Non-representable pages use standard LZ4 or normal swap fallback.
 
 config ZSWAP_COMPRESSOR_DEFAULT_DEFLATE
 	bool "Deflate"
@@ -114,6 +123,7 @@ endchoice
 config ZSWAP_COMPRESSOR_DEFAULT
        string
        depends on ZSWAP
+       default "id24" if ZSWAP_COMPRESSOR_DEFAULT_ID24
        default "deflate" if ZSWAP_COMPRESSOR_DEFAULT_DEFLATE
        default "lzo" if ZSWAP_COMPRESSOR_DEFAULT_LZO
        default "842" if ZSWAP_COMPRESSOR_DEFAULT_842

@@ -117,3 +117,12 @@ $(BUILD)/kernel_v53_bench: bench/kernel_v53_bench.c include/recipe.h include/rec
 
 $(BUILD)/kernel_debug_stress: tests/kernel_debug_stress.c include/recipe.h include/recipe_v5.h runtime/cache.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
+
+.PHONY: test-id24-codec
+$(BUILD)/id24_codec_test: tests/id24_codec_test.c include/id24_codec.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $< -ldl
+test-id24-codec: $(BUILD)/id24_codec_test
+	$(BUILD)/id24_codec_test
+
+$(BUILD)/id24_native_test: tests/id24_native_test.c | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
