@@ -414,3 +414,75 @@ The userspace tests and compilation of the extended harness pass on the
 development host; kernel compilation and live integration are still
 outstanding. This is not a production-ready or verified system-wide memory
 policy. Do not deploy it to a daily kernel yet.
+
+
+### ID24 v0.5.2 — adaptive materialization and fault profiling
+
+The v0.5.1 kernel passed the first live CachyOS 7.4.0-6 VM integration
+and 100 load/test/unload cycles. Its zero-round random median timings
+were 2.466/8.268/30.204 ms for 8/32/128 MiB respectively; sequential
+medians stayed around 0.7 ms. The original 228.894 ms 128 MiB outlier
+was not reproduced. These are guest results and not bare-metal claims.
+
+This experimental revision preserves the v0.5 userspace engine and
+device ABI. It adds a bounded, two-level direct-index directory:
+one small mapping-relative top directory and lazy 512-slot leaves.
+A successful atomic publication owns the allocation ref, competing
+allocations are released, and published entries remain immutable until
+the final VMA closes. Directory allocation failure falls back to the
+XArray. Leaf/page allocation failures return OOM for mandatory work;
+speculative failures stop batching without failing an already inserted
+primary page. The global 1 GiB logical reservation remains unchanged.
+Directory/leaf metadata and transient concurrent candidates are extra.
+
+The predictor recognizes successive observed fault indices, not
+resident loads, and inserts up to 4 or 8 consecutive pages when this
+pattern repeats. It stays inside both the original mapping and current
+VMA, and uses single-page faults for recipes above 16 mixer rounds.
+It can mispredict, increase memory use, or increase first-touch latency.
+No background worker or permanent uncharged page pool is introduced;
+allocator pooling is deferred until profiling supports it. The kernel
+page allocator and GFP_KERNEL_ACCOUNT policy remain in use.
+
+Load-time parameters (read-only while loaded):
+
+- adaptive=0 profile=0: previous v0.5.1 fault routine (unmodified body).
+- adaptive=1 batch_pages=1: directory only.
+- adaptive=1 batch_pages=8: directory and adaptive batching (default).
+- profile=1: aggregate lookup (including directory leaf creation),
+  page allocation, recipe/tail initialization, publication, PTE
+  insertion, and total fault-handler timing, plus generation/reuse/race
+  and batch counters. Timing instrumentation changes performance and
+  must not be included in the uninstrumented A/B score. The fault timer
+  covers only the driver handler, not the enclosing generic VM path.
+  Counters are global since module insertion; speculative insertion
+  success includes an already installed PTE. Profile mode on adaptive=0
+  uses an instrumented equivalent of the legacy path.
+
+In the host checkout, build against matching headers:
+
+    make -C oneproject test
+    make -C oneproject module LLVM=1
+    make -C oneproject .build/kernel_v5_test .build/kernel_v5_bench
+    vng -r --cpus 8 --memory 8G
+
+Inside the fresh disposable VM, from the repository root:
+
+    sudo python3 oneproject/bench/validate_v52.py --trials 5 --stress 100 --profile
+    sudo dmesg | grep -iE 'BUG:|Oops:|panic|WARNING:|use-after-free|corruption|KASAN|oneproject'
+
+The runner checks the guest hostname, requires a previously unloaded
+module, tests each variant, rotates fresh module runs, performs
+same-workload medians and separate profiling, then tests 100
+load/integration/unload cycles under adaptive mode. It also prints
+process fault counts (including userspace startup and oracle work,
+not solely the timed driver path). Compare the directory-only and
+adaptive rows to identify costs and benefits of batching separately.
+The extended integration suite checks nonzero offsets, split/inaccessible
+VMA boundaries, partial final pages and directory leaf boundaries in
+addition to previous concurrency, fork and reservation tests.
+
+Development-host userspace correctness and harness compilation pass.
+Matching kernel headers are unavailable in this environment: v0.5.2
+kernel compilation, live correctness, timings and stress are not yet
+verified. Do not load this experimental build on a daily-use kernel.

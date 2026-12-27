@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Experimental computation-on-demand memory; read-only fixed u64 recipes (ID24 v0.5.1).
+ * Experimental computation-on-demand memory; read-only fixed u64 recipes (ID24 v0.5.2).
  * No changes to the normal kernel allocators, scheduler, or existing file ABI.
  */
 #include <linux/atomic.h>
@@ -8,15 +8,84 @@
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/kref.h>
+#include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/xarray.h>
 #include "../include/recipe_v5.h"
+
+/* Load-time controls keep measurement and policy separately selectable. */
+static bool adaptive = true;
+module_param(adaptive, bool, 0444);
+MODULE_PARM_DESC(adaptive, "Use sparse direct directory and adaptive fault batching");
+
+static bool profile;
+module_param(profile, bool, 0444);
+MODULE_PARM_DESC(profile, "Collect fault stage timing (adds overhead)");
+
+static unsigned int batch_pages = 8;
+module_param(batch_pages, uint, 0444);
+MODULE_PARM_DESC(batch_pages, "Maximum sequential fault batch (1-8, clamped)");
+
+#define OP_LEAF_SHIFT 9
+#define OP_LEAF_SLOTS (1UL << OP_LEAF_SHIFT)
+#define OP_BATCH_MAX 8
+
+struct op_leaf {
+	struct page *pages[OP_LEAF_SLOTS];
+};
+
+enum op_stage { OP_LOOKUP, OP_ALLOC, OP_FILL, OP_PUBLISH, OP_PTE, OP_TOTAL, OP_STAGES };
+static const char * const op_stage_names[OP_STAGES] = {
+	"lookup", "allocation", "evaluation", "publication", "pte", "fault"
+};
+static atomic64_t op_stage_calls[OP_STAGES];
+static atomic64_t op_stage_ns[OP_STAGES];
+static atomic64_t op_generated, op_reused, op_races, op_prefetched;
+static atomic64_t op_batch_candidates, op_batch_faults;
+
+static inline u64 op_clock(void)
+{
+	return profile ? ktime_get_ns() : 0;
+}
+
+static inline void op_measure(enum op_stage stage, u64 start)
+{
+	if (profile) {
+		atomic64_add(ktime_get_ns() - start, &op_stage_ns[stage]);
+		atomic64_inc(&op_stage_calls[stage]);
+	}
+}
+
+static int op_stats_get(char *buffer, const struct kernel_param *kp)
+{
+	int n = 0, i;
+
+	n += scnprintf(buffer + n, PAGE_SIZE - n,
+		       "generated=%lld reused=%lld races=%lld prefetched=%lld batch_candidates=%lld batch_faults=%lld\n",
+		       (long long)atomic64_read(&op_generated),
+		       (long long)atomic64_read(&op_reused),
+		       (long long)atomic64_read(&op_races),
+		       (long long)atomic64_read(&op_prefetched),
+		       (long long)atomic64_read(&op_batch_candidates),
+		       (long long)atomic64_read(&op_batch_faults));
+	for (i = 0; i < OP_STAGES; i++)
+		n += scnprintf(buffer + n, PAGE_SIZE - n, "%s calls=%lld ns=%lld\n",
+			       op_stage_names[i],
+			       (long long)atomic64_read(&op_stage_calls[i]),
+			       (long long)atomic64_read(&op_stage_ns[i]));
+	return n;
+}
+
+static const struct kernel_param_ops op_stats_ops = { .get = op_stats_get };
+module_param_cb(profile_stats, &op_stats_ops, NULL, 0444);
+MODULE_PARM_DESC(profile_stats, "Aggregate timings since module load (enable profile=1)");
 
 struct op_file {
 	struct mutex lock;
@@ -30,6 +99,13 @@ struct op_mapping {
 	struct kref ref;
 	struct oneproject_recipe_v5 config;
 	struct xarray pages;
+	struct op_leaf **directory;
+	unsigned long nr_leaves;
+	spinlock_t predictor_lock;
+	unsigned long next_page;
+	unsigned int consecutive;
+	bool seen;
+
 	unsigned long first_page;
 	unsigned long nr_pages;
 	u64 reserved_bytes;
@@ -55,8 +131,22 @@ static void op_mapping_free(struct kref *ref)
 	struct page *page;
 
 	/* Entries are immutable and no fault can outlive the last VMA ref. */
-	xa_for_each(&m->pages, index, page)
-		put_page(page);
+	if (m->directory) {
+		unsigned long i, j;
+		for (i = 0; i < m->nr_leaves; i++) {
+			struct op_leaf *leaf = m->directory[i];
+			if (!leaf)
+				continue;
+			for (j = 0; j < OP_LEAF_SLOTS; j++)
+				if (leaf->pages[j])
+					put_page(leaf->pages[j]);
+			kfree(leaf);
+		}
+		kfree(m->directory);
+	} else {
+		xa_for_each(&m->pages, index, page)
+			put_page(page);
+	}
 	xa_destroy(&m->pages);
 	atomic64_sub(m->reserved_bytes, &op_reserved_bytes);
 	kfree(m);
@@ -76,7 +166,7 @@ static void op_vma_close(struct vm_area_struct *vma)
 	kref_put(&m->ref, op_mapping_free);
 }
 
-static vm_fault_t op_fault(struct vm_fault *vmf)
+static vm_fault_t op_fault_v51(struct vm_fault *vmf)
 {
 	struct op_mapping *m = vmf->vma->vm_private_data;
 	const __u64 per_page = PAGE_SIZE / sizeof(__u64);
@@ -128,6 +218,170 @@ static vm_fault_t op_fault(struct vm_fault *vmf)
 	}
 	/* The XArray owns the allocation ref; the PTE gets its own ref. */
 	return vmf_insert_page(vmf->vma, vmf->address, page);
+}
+
+/* Directory leaves and entries are installed once and live until the
+ * final VMA reference is dropped. Acquire pairs with cmpxchg publication.
+ */
+static struct page **op_slot(struct op_mapping *m, unsigned long index)
+{
+	unsigned long relative = index - m->first_page;
+	unsigned long bucket = relative >> OP_LEAF_SHIFT;
+	struct op_leaf *leaf, *other;
+
+	leaf = smp_load_acquire(&m->directory[bucket]);
+	if (!leaf) {
+		leaf = kzalloc(sizeof(*leaf), GFP_KERNEL_ACCOUNT);
+		if (!leaf)
+			return NULL;
+		other = cmpxchg(&m->directory[bucket], NULL, leaf);
+		if (other) {
+			kfree(leaf);
+			leaf = other;
+		}
+	}
+	return &leaf->pages[relative & (OP_LEAF_SLOTS - 1)];
+}
+
+/* Return a fully initialized backing page, retaining one mapping-owned ref.
+ * No page can be removed while the current VMA is alive.
+ */
+static struct page *op_backing(struct op_mapping *m, unsigned long index)
+{
+	const __u64 per_page = PAGE_SIZE / sizeof(__u64);
+	struct page *page, **slot = NULL;
+	void *old, *data;
+	__u64 filled;
+	u64 t = op_clock();
+
+	if (m->directory) {
+		slot = op_slot(m, index);
+		if (!slot) {
+			op_measure(OP_LOOKUP, t);
+			return NULL;
+		}
+		page = smp_load_acquire(slot);
+	} else {
+		page = xa_load(&m->pages, index);
+	}
+	op_measure(OP_LOOKUP, t);
+	if (page) {
+		if (profile)
+			atomic64_inc(&op_reused);
+		return page;
+	}
+
+	t = op_clock();
+	page = alloc_page(GFP_KERNEL_ACCOUNT);
+	op_measure(OP_ALLOC, t);
+	if (!page)
+		return NULL;
+	t = op_clock();
+	data = kmap_local_page(page);
+	filled = oneproject_fill_v5(&m->config.recipe, (__u64)index * per_page,
+				    data, per_page, m->config.rounds);
+	memset((__u64 *)data + filled, 0,
+	       PAGE_SIZE - filled * sizeof(__u64));
+	kunmap_local(data);
+	op_measure(OP_FILL, t);
+
+	t = op_clock();
+	if (slot)
+		old = cmpxchg(slot, NULL, page);
+	else
+		old = xa_cmpxchg(&m->pages, index, NULL, page, GFP_KERNEL_ACCOUNT);
+	op_measure(OP_PUBLISH, t);
+	if (!slot && xa_is_err(old)) {
+		put_page(page);
+		return NULL;
+	}
+	if (old) {
+		put_page(page);
+		page = old;
+		if (profile)
+			atomic64_inc(&op_races);
+	} else if (profile) {
+		atomic64_inc(&op_generated);
+	}
+	return page;
+}
+
+/* A consecutive fault stream is evidence of locality, not of individual
+ * loads. Bound speculative work to this VMA and this mapping. Random
+ * accesses and expensive recipes stay demand-only.
+ */
+static unsigned int op_choose_batch(struct op_mapping *m, struct vm_fault *vmf)
+{
+	unsigned int cap = clamp_t(unsigned int, batch_pages, 1, OP_BATCH_MAX);
+	unsigned int n = 1;
+	unsigned long remaining;
+
+	if (!adaptive || m->config.rounds > 16 || cap == 1)
+		return 1;
+	remaining = min(m->nr_pages - (vmf->pgoff - m->first_page),
+			(vmf->vma->vm_end - vmf->address) >> PAGE_SHIFT);
+	spin_lock(&m->predictor_lock);
+	if (m->seen && vmf->pgoff == m->next_page)
+		m->consecutive = min(m->consecutive + 1, 4U);
+	else
+		m->consecutive = 0;
+	if (m->consecutive >= 2)
+		n = min(cap, m->consecutive >= 4 ? 8U : 4U);
+	n = min_t(unsigned int, n, remaining);
+	m->next_page = vmf->pgoff + n;
+	m->seen = true;
+	spin_unlock(&m->predictor_lock);
+	return n;
+}
+
+static vm_fault_t op_fault(struct vm_fault *vmf)
+{
+	struct op_mapping *m = vmf->vma->vm_private_data;
+	struct page *page;
+	vm_fault_t result, speculative;
+	unsigned int n, i;
+	u64 start, t;
+
+	/* Exact previously validated fault path, for uninstrumented A/B. */
+	if (!adaptive && !profile)
+		return op_fault_v51(vmf);
+	if (vmf->pgoff < m->first_page ||
+	    vmf->pgoff - m->first_page >= m->nr_pages)
+		return VM_FAULT_SIGBUS;
+	start = op_clock();
+	page = op_backing(m, vmf->pgoff);
+	if (!page) {
+		result = VM_FAULT_OOM;
+		goto done;
+	}
+	t = op_clock();
+	result = vmf_insert_page(vmf->vma, vmf->address, page);
+	op_measure(OP_PTE, t);
+	if (result & VM_FAULT_ERROR)
+		goto done;
+
+	n = op_choose_batch(m, vmf);
+	if (profile && n > 1) {
+		atomic64_inc(&op_batch_faults);
+		atomic64_add(n - 1, &op_batch_candidates);
+	}
+	for (i = 1; i < n; i++) {
+		/* Speculation must never turn a successful main fault into failure. */
+		page = op_backing(m, vmf->pgoff + i);
+		if (!page)
+			break;
+		t = op_clock();
+		speculative = vmf_insert_page(vmf->vma,
+				vmf->address + (unsigned long)i * PAGE_SIZE, page);
+		op_measure(OP_PTE, t);
+		if (speculative & VM_FAULT_ERROR)
+			break;
+		if (profile)
+			atomic64_inc(&op_prefetched);
+	}
+done:
+	op_measure(OP_TOTAL, start);
+	return result;
 }
 
 static const struct vm_operations_struct op_vm_ops = {
@@ -215,6 +469,13 @@ static int op_mmap(struct file *file, struct vm_area_struct *vma)
 		return -ENOMEM;
 	}
 	xa_init(&m->pages);
+	spin_lock_init(&m->predictor_lock);
+	if (adaptive) {
+		m->nr_leaves = DIV_ROUND_UP(length, OP_LEAF_SLOTS);
+		/* On allocation failure retain the XArray fallback. */
+		m->directory = kcalloc(m->nr_leaves, sizeof(*m->directory),
+				       GFP_KERNEL_ACCOUNT);
+	}
 	kref_init(&m->ref);
 	vm_flags_clear(vma, VM_MAYWRITE | VM_MAYEXEC);
 	vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
@@ -243,6 +504,6 @@ static struct miscdevice op_device = {
 
 module_misc_device(op_device);
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.5.1");
-MODULE_DESCRIPTION("The 1Project ID24 v0.5.1 experimental computation-on-demand memory");
+MODULE_VERSION("0.5.2");
+MODULE_DESCRIPTION("The 1Project ID24 v0.5.2 experimental computation-on-demand memory");
 

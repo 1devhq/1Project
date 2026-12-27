@@ -5,8 +5,9 @@ config ONEPROJECT_ID24
 	default n
 	help
 	  Build the opt-in read-only deterministic recipe device with the
-	  ID24 v0.5.1 batched scalar evaluator and bounded shared pages. This does not replace normal
-	  virtual memory or intercept other processes' memory accesses.
+	  ID24 v0.5.2 bounded shared pages and adaptive fault batching.
+	  This does not replace normal virtual memory or intercept other
+	  processes' memory accesses.
 	  Access is restricted by the device's root-only permissions.
 	  The interface is experimental; use a disposable test VM.
 	  Say N unless you are explicitly testing this research feature.

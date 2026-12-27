@@ -121,6 +121,63 @@ static void lifecycle_test(size_t ps)
 	puts("kernel concurrent faults, fork, close and split lifetime: PASS");
 }
 
+/* Sequential speculation must not cross PROT_NONE/split VMA boundaries,
+ * the original mmap offset, or the logical tail of the recipe.
+ */
+static void batch_boundary_test(size_t ps)
+{
+	const size_t pp = ps / 8, pages = 48, offset = 7;
+	struct oneproject_recipe_v5 cfg = {{(offset + pages)*pp - 3,
+					    ~0ULL - 11, 37}, 0, 0};
+	int fd = open("/dev/oneproject-memory", O_RDWR | O_CLOEXEC);
+	assert(fd >= 0);
+	for (unsigned rounds = 0; rounds <= 16; rounds += 16) {
+		cfg.rounds = rounds;
+		assert(ioctl(fd, ONEPROJECT_SET_RECIPE_V5, &cfg) == 0);
+		__u64 *p = mmap(NULL, pages*ps, PROT_READ, MAP_SHARED, fd,
+				(off_t)(offset*ps));
+		assert(p != MAP_FAILED);
+		assert(mprotect(p + 9*pp, ps, PROT_NONE) == 0);
+		for (size_t i = 0; i < 9*pp; i++)
+			assert(p[i] == op_compute(&cfg.recipe, offset*pp+i, rounds));
+		assert(mprotect(p + 9*pp, ps, PROT_READ) == 0);
+		assert(munmap(p + 23*pp, ps) == 0);
+		for (size_t i = 9*pp; i < pages*pp; i++) {
+			if (i / pp == 23)
+				continue;
+			size_t index = offset*pp + i;
+			__u64 expected = index < cfg.recipe.count ?
+				op_compute(&cfg.recipe, index, rounds) : 0;
+			assert(p[i] == expected);
+		}
+		assert(munmap(p, 23*ps) == 0);
+		assert(munmap(p + 24*pp, (pages-24)*ps) == 0);
+	}
+	assert(close(fd) == 0);
+	puts("kernel sequential batch, offsets, VMA boundaries and tail: PASS");
+}
+
+/* Hit both sides of the directory leaf boundary and request out of order. */
+static void directory_test(size_t ps)
+{
+	size_t pp = ps / 8, pages = 1030;
+	struct oneproject_recipe_v5 cfg = {{pages*pp, 5, 17}, 0, 0};
+	int fd = open("/dev/oneproject-memory", O_RDWR | O_CLOEXEC);
+	assert(fd >= 0);
+	assert(ioctl(fd, ONEPROJECT_SET_RECIPE_V5, &cfg) == 0);
+	const volatile __u64 *p = mmap(NULL, pages*ps, PROT_READ, MAP_SHARED, fd, 0);
+	assert(p != MAP_FAILED);
+	const size_t order[] = {1025, 0, 511, 512, 1023, 1024, 1, 1029, 512};
+	for (size_t i = 0; i < sizeof(order)/sizeof(order[0]); i++) {
+		size_t idx = order[i]*pp;
+		assert(p[idx] == op_compute(&cfg.recipe, idx, 0));
+		assert(p[idx+pp-1] == op_compute(&cfg.recipe, idx+pp-1, 0));
+	}
+	assert(munmap((void *)p, pages*ps) == 0);
+	assert(close(fd) == 0);
+	puts("kernel sparse directory leaf boundaries: PASS");
+}
+
 static void budget_test(size_t ps)
 {
 	int fd = open("/dev/oneproject-memory", O_RDWR | O_CLOEXEC);
@@ -181,6 +238,8 @@ int main(int argc, char **argv)
 	puts("kernel v0.5: PASS (mixed faults, padding, ABI, snapshot, permissions)");
 	lifecycle_test((size_t)ps);
 	budget_test((size_t)ps);
+	batch_boundary_test((size_t)ps);
+	directory_test((size_t)ps);
 	alarm(0);
-	puts("kernel v0.5.1 integration: PASS");
+	puts("kernel v0.5.2 integration: PASS");
 }
