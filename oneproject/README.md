@@ -732,6 +732,54 @@ Sysbench case, from the repository root:
 
     sudo sysbench oneproject/bench/id24_sysbench.lua --threads=1 --events=5 --time=0 --id24-mode=native --id24-mib=128 --id24-pattern=sequential --id24-rounds=16 run
 
-The harness and userspace C helper compile locally; eager/direct
-reference checks pass. The new built-in kernel, live page-cache reclaim,
-Sysbench Lua execution and native performance still require guest tests.
+The native mmap baseline passed live guest correctness and all 180
+Sysbench events on a Ryzen 7 9800X3D (8 guest vCPUs, 8 GiB). Median
+total times in ms for eager/native mmap/direct, respectively, were
+45.395/0.552/0.089 (sequential 0 rounds), 25.225/45.686/0.383
+(random 0), 199.990/2.622/4.462 (sequential 16), and
+204.039/216.088/5.301 (random 16). These are sparse synthetic access
+results, not general memory bandwidth or whole-system speedups.
+
+### Native ID24: sparse reads, random gather and readiness gates
+
+The previous mmap mode and benchmark remain available unchanged in the
+comparison. New paths target sparse random access, which previously
+materialized almost the whole array for 200,000 scattered reads:
+
+* Ordinary read/pread/preadv requests of at most 512 bytes compute just
+  the relevant values, including unaligned byte ranges and EOF. Larger
+  reads and mapped loads still use the normal reclaimable filemap path.
+* ONEPROJECT_GATHER_RECIPE on a recipe fd takes up to 1,024 indices per
+  call and returns exact values in the same user array. It validates
+  bounds before copying output and allocates no recipe data pages.
+  This is an explicit new API, not a transparent speedup of mmap loads.
+* The Sysbench matrix compares eager, native mmap, direct and gather,
+  retaining the same reads, seeds and checksums. It reports separate
+  random-access speed gates instead of treating correctness as speed.
+* A completely unmodified `dd` process consumes either an eager memfd
+  or native recipe fd through stdin using standard reads and seeks. The
+  test checks exact output, zero native data-page generation, and total
+  time including input creation and process launch. This demonstrates
+  compatibility for supplied recipe input, not automatic discovery of
+  arbitrary applications' data semantics.
+
+Run the regular native VM build and validation as above. Then exit the
+VM and build each debug profile separately from the host:
+
+    env JOBS=14 bash oneproject/bench/build_debug_vm.sh kasan
+
+In that guest:
+
+    sudo python3 oneproject/bench/validate_recipe_stress.py --profile kasan --seconds 900
+
+Exit, build the KCSAN profile on the host, then in that guest run:
+
+    sudo python3 oneproject/bench/validate_recipe_stress.py --profile kcsan --seconds 900
+
+The bounded stress runner verifies config/Lockdep and logs, exact
+readback under cgroup-v2 reclaim, concurrent lifetime churn, and zero
+outstanding reservation. KASAN also checks kmemleak. All tests must run
+inside the read-only-root guest. Passing finite runs is evidence, not
+a guarantee of daily-driver stability. New kernel paths require live
+VM validation; ordinary writable malloc/mmap memory is not automatically
+translated into recipes.

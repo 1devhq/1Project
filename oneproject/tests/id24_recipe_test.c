@@ -6,9 +6,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "../include/id24_native.h"
@@ -58,6 +60,34 @@ int main(void)
 	assert(madvise(p, bytes, MADV_RANDOM) == 0);
 	size_t initial = resident(p, bytes, ps);
 	assert(initial == 0);
+	/* Batch and ordinary short reads must preserve zero residency. */
+	__u64 gather[5] = {0, 17, cfg.recipe.count - 1, 17, 2033};
+	__u64 expected[5];
+	for (size_t i = 0; i < 5; i++)
+		expected[i] = op_compute(&cfg.recipe, gather[i], cfg.rounds);
+	struct oneproject_gather request = {(uintptr_t)gather, 5, 0};
+	assert(ioctl(fd, ONEPROJECT_GATHER_RECIPE, &request) == 0);
+	assert(memcmp(gather, expected, sizeof(gather)) == 0);
+	gather[0] = 19; gather[1] = cfg.recipe.count;
+	assert(ioctl(fd, ONEPROJECT_GATHER_RECIPE, &request) == -1 && errno == ERANGE);
+	assert(gather[0] == 19 && gather[1] == cfg.recipe.count);
+	request.count = ONEPROJECT_GATHER_MAX + 1;
+	assert(ioctl(fd, ONEPROJECT_GATHER_RECIPE, &request) == -1 && errno == EINVAL);
+	request.count = 1; request.values = 0;
+	assert(ioctl(fd, ONEPROJECT_GATHER_RECIPE, &request) == -1 && errno == EFAULT);
+	__u64 words[65]; unsigned char buffer[512];
+	assert(oneproject_fill_v5(&cfg.recipe, 511, words, 65, cfg.rounds) == 65);
+	assert(pread(fd, buffer, sizeof(buffer), 511*8+3) == sizeof(buffer));
+	assert(memcmp(buffer, (unsigned char *)words+3, sizeof(buffer)) == 0);
+	struct iovec iov[2] = {{buffer, 7}, {buffer+7, 13}};
+	assert(preadv(fd, iov, 2, 511*8+3) == 20);
+	assert(memcmp(buffer, (unsigned char *)words+3, 20) == 0);
+	assert(pread(fd, buffer, sizeof(buffer), st.st_size-3) == 3);
+	__u64 tail = op_compute(&cfg.recipe, cfg.recipe.count-1, cfg.rounds);
+	assert(memcmp(buffer, (unsigned char *)&tail+5, 3) == 0);
+	assert(pread(fd, buffer, sizeof(buffer), st.st_size) == 0);
+	assert(resident(p, bytes, ps) == 0);
+	puts("batch gather and ordinary short reads: PASS (zero pages, unaligned, vectored, EOF, bounds)");
 	const size_t indices[] = {0, pp*17+3, pp*1027+17, bytes/8-4};
 	for (size_t i = 0; i < sizeof(indices)/sizeof(indices[0]); i++)
 		assert(p[indices[i]] == op_compute(&cfg.recipe, indices[i], cfg.rounds));
@@ -79,6 +109,7 @@ int main(void)
 	__u64 v;
 	assert(pread(fd, &v, sizeof(v), ps) == sizeof(v));
 	assert(v == op_compute(&cfg.recipe, pp, cfg.rounds));
+	assert(((volatile __u64 *)p)[pp] == v); /* populate before range discard */
 
 	/* A range discard must not evict an unrelated cached page. */
 	assert(munmap(p, bytes) == 0);

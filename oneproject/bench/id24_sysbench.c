@@ -41,7 +41,7 @@ uint64_t id24_bench_expected(uint64_t count, unsigned rounds, unsigned reads,
 	return sum;
 }
 
-/* mode: 0 conventional eager RAM, 1 built-in kernel recipe, 2 direct compute. */
+/* mode: 0 eager RAM, 1 native mmap, 2 direct compute, 3 native gather. */
 int id24_bench_event(unsigned mode, uint64_t count, unsigned rounds,
 		    unsigned reads, unsigned random, uint64_t expected,
 		    struct id24_bench_result *out)
@@ -54,7 +54,7 @@ int id24_bench_event(unsigned mode, uint64_t count, unsigned rounds,
 	size_t bytes;
 
 	if (!count || count > ONEPROJECT_MAX_BYTES/8 || !reads ||
-	    (!random && reads > count) || rounds > ONEPROJECT_V5_MAX_ROUNDS || mode > 2)
+	    (!random && reads > count) || rounds > ONEPROJECT_V5_MAX_ROUNDS || mode > 3)
 		return -EINVAL;
 	bytes = count * 8;
 	start = now_ms();
@@ -64,7 +64,7 @@ int id24_bench_event(unsigned mode, uint64_t count, unsigned rounds,
 		if (p == MAP_FAILED)
 			return -errno;
 		oneproject_fill_v5(&cfg.recipe, 0, p, count, rounds);
-	} else if (mode == 1) {
+	} else if (mode == 1 || mode == 3) {
 		control = open(ONEPROJECT_NATIVE_DEVICE, O_RDONLY | O_CLOEXEC);
 		if (control < 0)
 			return -errno;
@@ -73,14 +73,16 @@ int id24_bench_event(unsigned mode, uint64_t count, unsigned rounds,
 			rc = -errno;
 			goto cleanup_error;
 		}
-		p = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
-		if (p == MAP_FAILED) {
-			rc = -errno;
-			goto cleanup_error;
-		}
-		if (random && madvise(p, bytes, MADV_RANDOM)) {
-			rc = -errno;
-			goto cleanup_error;
+		if (mode == 1) {
+			p = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+			if (p == MAP_FAILED) {
+				rc = -errno;
+				goto cleanup_error;
+			}
+			if (random && madvise(p, bytes, MADV_RANDOM)) {
+				rc = -errno;
+				goto cleanup_error;
+			}
 		}
 	}
 
@@ -88,6 +90,21 @@ int id24_bench_event(unsigned mode, uint64_t count, unsigned rounds,
 	if (mode == 2) {
 		for (unsigned i = 0; i < reads; i++)
 			sum += op_compute(&cfg.recipe, index_at(i, count, random, &seed), rounds);
+	} else if (mode == 3) {
+		__u64 values[ONEPROJECT_GATHER_MAX];
+		for (unsigned i = 0; i < reads;) {
+			unsigned n = reads - i;
+			if (n > ONEPROJECT_GATHER_MAX) n = ONEPROJECT_GATHER_MAX;
+			for (unsigned j = 0; j < n; j++)
+				values[j] = index_at(i+j, count, random, &seed);
+			struct oneproject_gather req = {(uintptr_t)values, n, 0};
+			if (ioctl(fd, ONEPROJECT_GATHER_RECIPE, &req)) {
+				rc = -errno;
+				goto cleanup_error;
+			}
+			for (unsigned j = 0; j < n; j++) sum += values[j];
+			i += n;
+		}
 	} else {
 		const volatile __u64 *values = p;
 		for (unsigned i = 0; i < reads; i++)
@@ -109,4 +126,37 @@ cleanup_error:
 	out->read_ms = end - read_start;
 	out->cleanup_ms = now_ms() - end;
 	return 0;
+}
+
+/* Provide a seekable stdin to a completely unmodified external program.
+ * Both paths expose identical data; eager initialization is timed too. */
+int id24_bench_open_input(unsigned native, uint64_t count, unsigned rounds)
+{
+	struct oneproject_recipe_v5 cfg = {{count, 123, 37}, rounds, 0};
+	int fd, control, error;
+	void *p;
+	size_t bytes;
+	if (!count || count > ONEPROJECT_MAX_BYTES/8 || rounds > ONEPROJECT_V5_MAX_ROUNDS || native > 1)
+		return -EINVAL;
+	if (native) {
+		control = open(ONEPROJECT_NATIVE_DEVICE, O_RDONLY | O_CLOEXEC);
+		if (control < 0) return -errno;
+		fd = ioctl(control, ONEPROJECT_CREATE_RECIPE_FD, &cfg);
+		error = errno;
+		close(control);
+		return fd < 0 ? -error : fd;
+	}
+	bytes = count * 8;
+	fd = memfd_create("id24-eager-input", MFD_CLOEXEC);
+	if (fd < 0) return -errno;
+	if (ftruncate(fd, bytes)) goto fail;
+	p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED) goto fail;
+	oneproject_fill_v5(&cfg.recipe, 0, p, count, rounds);
+	if (munmap(p, bytes)) goto fail;
+	return fd;
+fail:
+	error = errno;
+	close(fd);
+	return -error;
 }

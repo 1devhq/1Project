@@ -14,8 +14,10 @@
 #include <linux/module.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/swap.h>
 #include <linux/uaccess.h>
+#include <linux/uio.h>
 #include "../include/id24_native.h"
 
 struct id24_object {
@@ -97,6 +99,73 @@ static const struct address_space_operations id24_aops = {
 	.read_folio = id24_read_folio,
 };
 
+/* Small ordinary reads need neither a page-cache allocation nor a fault.
+ * Larger reads retain the already validated filemap path. */
+static ssize_t id24_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct file *file = iocb->ki_filp;
+	struct id24_object *obj = file->private_data;
+	__u64 values[65];
+	loff_t pos = iocb->ki_pos, size = i_size_read(file_inode(file));
+	size_t n = iov_iter_count(to), offset, copied, words;
+
+	if (n > 512 || (iocb->ki_flags & (IOCB_DIRECT | IOCB_NOWAIT)))
+		return generic_file_read_iter(iocb, to);
+	if (pos < 0)
+		return -EINVAL;
+	if (!n || pos >= size)
+		return 0;
+	n = min_t(u64, n, size - pos);
+	offset = pos % sizeof(__u64);
+	words = DIV_ROUND_UP(n + offset, sizeof(__u64));
+	if (oneproject_fill_v5(&obj->cfg.recipe, pos / sizeof(__u64), values,
+			      words, obj->cfg.rounds) != words)
+		return -EIO;
+	copied = copy_to_iter((char *)values + offset, n, to);
+	iocb->ki_pos += copied;
+	return copied ? (ssize_t)copied : -EFAULT;
+}
+
+/* Explicit bounded random gather: one syscall per batch rather than one
+ * fault per distinct page. The immutable recipe is pinned by the file. */
+static long id24_gather(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct id24_object *obj = file->private_data;
+	struct oneproject_gather req;
+	void __user *user_values;
+	__u64 *values;
+	size_t bytes;
+	unsigned int i;
+	long ret = 0;
+
+	if (cmd != ONEPROJECT_GATHER_RECIPE)
+		return -ENOTTY;
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+	if (!req.count || req.count > ONEPROJECT_GATHER_MAX || req.reserved)
+		return -EINVAL;
+	if ((__u64)(unsigned long)req.values != req.values)
+		return -EFAULT;
+	user_values = (void __user *)(unsigned long)req.values;
+	bytes = req.count * sizeof(*values);
+	values = memdup_user(user_values, bytes);
+	if (IS_ERR(values))
+		return PTR_ERR(values);
+	for (i = 0; i < req.count; i++) {
+		if (values[i] >= obj->cfg.recipe.count) {
+			ret = -ERANGE;
+			goto out;
+		}
+		oneproject_fill_v5(&obj->cfg.recipe, values[i], &values[i], 1,
+				   obj->cfg.rounds);
+	}
+	if (copy_to_user(user_values, values, bytes))
+		ret = -EFAULT;
+out:
+	kfree(values);
+	return ret;
+}
+
 static int id24_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	unsigned long pages = DIV_ROUND_UP_ULL(i_size_read(file_inode(file)), PAGE_SIZE);
@@ -177,7 +246,11 @@ static int id24_fadvise(struct file *file, loff_t offset, loff_t len,
 
 static const struct file_operations id24_file_ops = {
 	.owner = THIS_MODULE,
-	.read_iter = generic_file_read_iter,
+	.read_iter = id24_read_iter,
+	.unlocked_ioctl = id24_gather,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
 	.llseek = generic_file_llseek,
 	.mmap = id24_mmap,
 	.fadvise = id24_fadvise,
