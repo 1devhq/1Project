@@ -35,6 +35,7 @@ static int make_recipe(int control, struct oneproject_recipe_v5 *cfg)
 
 int main(void)
 {
+	setvbuf(stdout, NULL, _IONBF, 0);
 	const size_t ps = (size_t)sysconf(_SC_PAGESIZE), pp = ps / 8;
 	const size_t bytes = 128U << 20;
 	assert(ps && bytes % ps == 0);
@@ -67,7 +68,10 @@ int main(void)
 	assert(munmap(p, bytes) == 0);
 	assert(posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0);
 	p = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
-	assert(p != MAP_FAILED && resident(p, bytes, ps) == 0);
+	assert(p != MAP_FAILED);
+	size_t after_discard = resident(p, bytes, ps);
+	printf("full cache discard: remaining_pages=%zu\n", after_discard);
+	assert(after_discard == 0);
 	assert(madvise(p, bytes, MADV_RANDOM) == 0);
 	/* Explicit clean cache discard and reconstruction from the recipe. */
 	assert(p[indices[2]] == op_compute(&cfg.recipe, indices[2], cfg.rounds));
@@ -75,6 +79,16 @@ int main(void)
 	__u64 v;
 	assert(pread(fd, &v, sizeof(v), ps) == sizeof(v));
 	assert(v == op_compute(&cfg.recipe, pp, cfg.rounds));
+
+	/* A range discard must not evict an unrelated cached page. */
+	assert(munmap(p, bytes) == 0);
+	assert(posix_fadvise(fd, ps, ps, POSIX_FADV_DONTNEED) == 0);
+	p = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fd, 0);
+	assert(p != MAP_FAILED);
+	assert(resident(p + pp, ps, ps) == 0);
+	assert(resident(p + pp * 1027, ps, ps) == 1);
+	assert(p[pp] == op_compute(&cfg.recipe, pp, cfg.rounds));
+	puts("range cache discard: PASS (requested page evicted, unrelated page retained)");
 
 	/* Independent recipe objects never share the singleton inode. */
 	struct oneproject_recipe_v5 other = {{pp, 91, 3}, 0, 0};

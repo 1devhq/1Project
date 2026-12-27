@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/pagemap.h>
 #include <linux/slab.h>
+#include <linux/swap.h>
 #include <linux/uaccess.h>
 #include "../include/id24_native.h"
 
@@ -136,6 +137,7 @@ static int id24_release(struct inode *inode, struct file *file)
 static int id24_fadvise(struct file *file, loff_t offset, loff_t len,
 		       int advice)
 {
+	struct address_space *mapping = file->f_mapping;
 	pgoff_t first, last;
 	u64 end;
 
@@ -150,7 +152,7 @@ static int id24_fadvise(struct file *file, loff_t offset, loff_t len,
 		return 0;
 	first = DIV_ROUND_UP_ULL((u64)offset, PAGE_SIZE);
 	if (!len) {
-		last = ULONG_MAX;
+		last = (i_size_read(file_inode(file)) - 1) >> PAGE_SHIFT;
 	} else {
 		end = min_t(u64, (u64)offset + (u64)len,
 			    round_up((u64)i_size_read(file_inode(file)), (u64)PAGE_SIZE));
@@ -158,7 +160,20 @@ static int id24_fadvise(struct file *file, loff_t offset, loff_t len,
 			return 0;
 		last = (end >> PAGE_SHIFT) - 1;
 	}
-	invalidate_mapping_pages(file->f_mapping, first, last);
+	if (first > last)
+		return 0;
+	/* Like generic_fadvise, release deferred LRU-batch references first.
+	 * Retry only if pages in the requested range remain after the local
+	 * drain; remote CPUs may still hold batch references. Mapped, pinned
+	 * or busy folios remain eligible for normal reclaim later.
+	 */
+	lru_add_drain();
+	invalidate_mapping_pages(mapping, first, last);
+	if (filemap_range_has_page(mapping, (loff_t)first << PAGE_SHIFT,
+				   ((loff_t)last + 1) * PAGE_SIZE - 1)) {
+		lru_add_drain_all();
+		invalidate_mapping_pages(mapping, first, last);
+	}
 	return 0;
 }
 

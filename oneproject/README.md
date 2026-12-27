@@ -695,7 +695,10 @@ The existing device and zswap codec remain separate experiments.
 * Clean folios carry no private backing-page reference, can be reclaimed
   by the VM, and are recreated from the immutable recipe. No compression
   or swap backend is needed for recipe files. Explicit POSIX_FADV_DONTNEED
-  discards eligible clean unmapped folios using normal invalidation.
+  discards eligible clean unmapped folios using normal invalidation,
+  draining deferred per-CPU LRU references before invalidation and
+  retrying after a global drain if the requested range remains cached.
+  This is a best-effort hint; pinned, mapped, or busy pages can remain.
 * Each object has a unique inode, an independent recipe and a read-only
   descriptor. VMAs pin the file; the last file release frees the recipe
   and logical accounting. The aggregate object budget is 1 GiB, separate
@@ -712,7 +715,7 @@ In the new guest from the checkout root:
     sudo python3 oneproject/bench/validate_recipe.py
 
 The runner first tests ordinary read/pread, exact sparse readback,
-initial zero resident pages, cache discard and regeneration, bounds,
+initial zero resident pages, full and range cache discard and regeneration, bounds,
 permissions, distinct recipes and fork/close lifetime. It then uses the
 installed, unmodified Sysbench executable with a LuaJIT/C custom workload
 for three modes: eager ordinary RAM, native recipe file, and direct
