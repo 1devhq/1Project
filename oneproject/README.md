@@ -558,3 +558,64 @@ work to mmap actually improved end-to-end cost.
 All userspace tests and new harness compilation pass locally. Kernel
 compilation, partial-failure cleanup, zero-fault gate, and performance
 are unverified until run on matching kernel in a disposable VM.
+
+### ID24 v0.5.3.1 — debug-kernel stability qualification
+
+The first guest run of the rollback fix passed all integration tests,
+16 injected partial-map failures followed by a 1 GiB reservation,
+all eight zero-handler-call gates and 100 load/unload cycles. The
+prepopulation policy won six of eight timing cases, not all of them.
+This is not a guarantee against kernel panics.
+
+The next stage uses two **separate VM-only kernels**, built from the full
+1Project kernel checkout with matching external modules:
+
+* Generic KASAN + Lockdep + kmemleak.
+* Strict KCSAN + Lockdep.
+
+On CachyOS, install missing build requirements via the normal package
+manager (a full system upgrade is included to avoid partial upgrades):
+
+    sudo pacman -Syu --needed base-devel clang llvm lld bc flex bison openssl libelf virtme-ng qemu-base virtiofsd
+
+Reboot if your normal system update requires it. From the repo root:
+
+    bash oneproject/bench/build_debug_vm.sh kasan
+
+The script builds in ~/.cache/oneproject-debug/kasan, never installs a
+kernel or module onto the host, and boots the result through virtme-ng
+with a read-only host root. The guest command is printed before launch:
+
+    sudo python3 oneproject/bench/validate_debug.py --profile kasan --module "$HOME/.cache/oneproject-debug/kasan/id24/kernel/oneproject_memory.ko"
+
+Run the second profile in a separate fresh VM after exiting the first
+with Ctrl+D:
+
+    bash oneproject/bench/build_debug_vm.sh kcsan
+
+    # Inside the new VM:
+    sudo python3 oneproject/bench/validate_debug.py --profile kcsan --module "$HOME/.cache/oneproject-debug/kcsan/id24/kernel/oneproject_memory.ko"
+
+Each run validates the exact kernel configuration, tests all three
+mapping policies plus partial insertion failure, runs 100 additional
+load/test/unload cycles, and stresses adaptive and prepopulated mappings
+for 15 minutes each with four concurrent workers. Workers fault and
+validate every page in variable 8–16 MiB mappings, exercise nonzero
+offsets, nonlinear recipes, fork, VMA protection changes and splitting.
+The VM cgroup uses a touched 384 MiB anonymous ballast, 352 MiB high
+threshold and 768 MiB maximum; the runner requires actual high events,
+no cgroup OOM and zero logical reservations after each batch. This is
+bounded cgroup pressure, not deliberate guest-wide OOM. KASAN runs also
+scan kmemleak before and after the workload. Kernel log diagnostics or
+lost log coverage fail the gate even when the report might be unrelated
+to ID24. KCSAN is sampled and kmemleak is heuristic: a pass is evidence,
+not proof of absence of bugs.
+
+For a quick smoke run, append --cycles 3 --pressure-seconds 10 to the
+guest command. For longer soak testing, use --pressure-seconds 3600
+(two hours of pressure per profile). A panic/hang or incomplete
+validation is a failure, not a pass. Do not load these builds on the host.
+
+The standalone userspace harness has been compiled and its Python/shell
+syntax checked; debug kernel builds and live qualification remain
+unverified until the two VM runs are completed.

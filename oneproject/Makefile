@@ -114,3 +114,6 @@ bench-kernel-v5: $(BUILD)/kernel_v5_bench
 
 $(BUILD)/kernel_v53_bench: bench/kernel_v53_bench.c include/recipe.h include/recipe_v5.h runtime/cache.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
+
+$(BUILD)/kernel_debug_stress: tests/kernel_debug_stress.c include/recipe.h include/recipe_v5.h runtime/cache.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
