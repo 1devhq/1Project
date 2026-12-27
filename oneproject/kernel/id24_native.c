@@ -18,7 +18,7 @@
 #include <linux/swap.h>
 #include <linux/uaccess.h>
 #include <linux/uio.h>
-#include "../include/id24_native.h"
+#include "../include/id24_native_eval.h"
 
 struct id24_object {
 	struct oneproject_recipe_v5 cfg;
@@ -105,23 +105,20 @@ static ssize_t id24_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
 	struct id24_object *obj = file->private_data;
-	__u64 values[65];
-	loff_t pos = iocb->ki_pos, size = i_size_read(file_inode(file));
-	size_t n = iov_iter_count(to), offset, copied, words;
+	__u64 values[ONEPROJECT_SHORT_READ_WORDS];
+	loff_t pos = iocb->ki_pos;
+	size_t n = iov_iter_count(to), copied;
+	unsigned int offset;
+	int prepared;
 
-	if (n > 512 || (iocb->ki_flags & (IOCB_DIRECT | IOCB_NOWAIT)))
+	if (n > ONEPROJECT_SHORT_READ_MAX || (iocb->ki_flags & (IOCB_DIRECT | IOCB_NOWAIT)))
 		return generic_file_read_iter(iocb, to);
 	if (pos < 0)
 		return -EINVAL;
-	if (!n || pos >= size)
-		return 0;
-	n = min_t(u64, n, size - pos);
-	offset = pos % sizeof(__u64);
-	words = DIV_ROUND_UP(n + offset, sizeof(__u64));
-	if (oneproject_fill_v5(&obj->cfg.recipe, pos / sizeof(__u64), values,
-			      words, obj->cfg.rounds) != words)
-		return -EIO;
-	copied = copy_to_iter((char *)values + offset, n, to);
+	prepared = oneproject_short_read_v5(&obj->cfg, pos, n, values, &offset);
+	if (prepared <= 0)
+		return prepared ? -EIO : 0;
+	copied = copy_to_iter((char *)values + offset, prepared, to);
 	iocb->ki_pos += copied;
 	return copied ? (ssize_t)copied : -EFAULT;
 }
@@ -135,7 +132,6 @@ static long id24_gather(struct file *file, unsigned int cmd, unsigned long arg)
 	void __user *user_values;
 	__u64 *values;
 	size_t bytes;
-	unsigned int i;
 	long ret = 0;
 
 	if (cmd != ONEPROJECT_GATHER_RECIPE)
@@ -148,16 +144,16 @@ static long id24_gather(struct file *file, unsigned int cmd, unsigned long arg)
 		return -EFAULT;
 	user_values = (void __user *)(unsigned long)req.values;
 	bytes = req.count * sizeof(*values);
-	values = memdup_user(user_values, bytes);
-	if (IS_ERR(values))
-		return PTR_ERR(values);
-	for (i = 0; i < req.count; i++) {
-		if (values[i] >= obj->cfg.recipe.count) {
-			ret = -ERANGE;
-			goto out;
-		}
-		oneproject_fill_v5(&obj->cfg.recipe, values[i], &values[i], 1,
-				   obj->cfg.rounds);
+	values = kmalloc(bytes, GFP_KERNEL_ACCOUNT);
+	if (!values)
+		return -ENOMEM;
+	if (copy_from_user(values, user_values, bytes)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	if (oneproject_gather_v5(&obj->cfg, values, req.count)) {
+		ret = -ERANGE;
+		goto out;
 	}
 	if (copy_to_user(user_values, values, bytes))
 		ret = -EFAULT;

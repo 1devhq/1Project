@@ -30,6 +30,7 @@ test: $(BUILD)/recipe_test $(BUILD)/memory_test
 	$(BUILD)/adaptive_v5_extra_test
 	$(BUILD)/kernel_v5_test --oracle-only
 	$(BUILD)/adaptive_v5_alloc_test
+	$(BUILD)/id24_native_eval_test
 module:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" $(KBUILD_TOOLCHAIN) modules
 integration: $(BUILD)/memory_test
@@ -132,3 +133,14 @@ $(BUILD)/id24_recipe_test: tests/id24_recipe_test.c include/id24_native.h includ
 
 $(BUILD)/libid24_sysbench.so: bench/id24_sysbench.c include/id24_native.h include/recipe_v5.h include/recipe.h runtime/cache.h | $(BUILD)
 	$(CC) $(CFLAGS) -fPIC -shared -o $@ $<
+
+$(BUILD)/id24_native_eval_test: tests/id24_native_eval_test.c include/id24_native_eval.h include/id24_native.h include/recipe_v5.h include/recipe.h runtime/cache.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
+test: $(BUILD)/id24_native_eval_test
+
+# x86 scalar-only arithmetic comparison: no SIMD/FPU registers, no syscall
+# or VM overhead. This measures the evaluator, not the running kernel.
+.PHONY: bench-native-eval
+bench-native-eval: | $(BUILD)
+	$(CC) $(CFLAGS) -mgeneral-regs-only -o $(BUILD)/id24_native_eval_scalar tests/id24_native_eval_test.c
+	$(BUILD)/id24_native_eval_scalar --bench

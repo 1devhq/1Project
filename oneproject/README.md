@@ -752,6 +752,9 @@ materialized almost the whole array for 200,000 scattered reads:
 * ONEPROJECT_GATHER_RECIPE on a recipe fd takes up to 1,024 indices per
   call and returns exact values in the same user array. It validates
   bounds before copying output and allocates no recipe data pages.
+  Its bounded staging allocation is charged to the memory cgroup.
+  Four independent scalar mixer chains are interleaved to improve
+  instruction-level parallelism without relying on SIMD/FPU state.
   This is an explicit new API, not a transparent speedup of mmap loads.
 * The Sysbench matrix compares eager, native mmap, direct and gather,
   retaining the same reads, seeds and checksums. It reports separate
@@ -783,3 +786,15 @@ inside the read-only-root guest. Passing finite runs is evidence, not
 a guarantee of daily-driver stability. New kernel paths require live
 VM validation; ordinary writable malloc/mmap memory is not automatically
 translated into recipes.
+
+The shared native evaluator is also tested by `make -C oneproject test`:
+8,320 deterministic randomized gather cases and 41,488 byte-range cases,
+including every round count, invalid indices, EOF, unaligned reads, zero
+stride, overflow and guard sentinels. ASan/UBSan passed this userspace
+test with leak detection disabled because the executor cannot run LSan
+under its tracing environment; the evaluator itself uses no heap.
+On this development executor, two scalar-only local comparisons gave
+~1.98–2.09x at 16 rounds, ~2.22–2.88x at 32, ~2.47–3.27x at 48,
+~2.52–2.87x at 64, and ~0.97–1.14x at zero rounds. Reproduce with
+`make -C oneproject bench-native-eval` on x86. These timings exclude
+syscalls, faults and scheduling, and are not Ryzen guest measurements.

@@ -75,6 +75,17 @@ int main(void)
 	assert(ioctl(fd, ONEPROJECT_GATHER_RECIPE, &request) == -1 && errno == EINVAL);
 	request.count = 1; request.values = 0;
 	assert(ioctl(fd, ONEPROJECT_GATHER_RECIPE, &request) == -1 && errno == EFAULT);
+	/* Readable but unwritable output and inaccessible input are rejected. */
+	__u64 *userpage = mmap(NULL, ps, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	assert(userpage != MAP_FAILED);
+	userpage[0] = 11;
+	request.values = (uintptr_t)userpage;
+	assert(mprotect(userpage, ps, PROT_READ) == 0);
+	assert(ioctl(fd, ONEPROJECT_GATHER_RECIPE, &request) == -1 && errno == EFAULT);
+	assert(userpage[0] == 11);
+	assert(mprotect(userpage, ps, PROT_NONE) == 0);
+	assert(ioctl(fd, ONEPROJECT_GATHER_RECIPE, &request) == -1 && errno == EFAULT);
+	assert(munmap(userpage, ps) == 0);
 	__u64 words[65]; unsigned char buffer[512];
 	assert(oneproject_fill_v5(&cfg.recipe, 511, words, 65, cfg.rounds) == 65);
 	assert(pread(fd, buffer, sizeof(buffer), 511*8+3) == sizeof(buffer));
@@ -86,6 +97,10 @@ int main(void)
 	__u64 tail = op_compute(&cfg.recipe, cfg.recipe.count-1, cfg.rounds);
 	assert(memcmp(buffer, (unsigned char *)&tail+5, 3) == 0);
 	assert(pread(fd, buffer, sizeof(buffer), st.st_size) == 0);
+	assert(lseek(fd, 511*8+3, SEEK_SET) == 511*8+3);
+	assert(read(fd, buffer, 20) == 20);
+	assert(memcmp(buffer, (unsigned char *)words+3, 20) == 0);
+	assert(lseek(fd, 0, SEEK_CUR) == 511*8+23);
 	assert(resident(p, bytes, ps) == 0);
 	puts("batch gather and ordinary short reads: PASS (zero pages, unaligned, vectored, EOF, bounds)");
 	const size_t indices[] = {0, pp*17+3, pp*1027+17, bytes/8-4};
@@ -126,14 +141,21 @@ int main(void)
 	int second = make_recipe(control, &other);
 	assert(pread(second, &v, sizeof(v), 0) == sizeof(v) && v == 91);
 	assert(close(second) == 0 && close(control) == 0);
-	assert(close(fd) == 0);
 	pid_t pid = fork();
 	assert(pid >= 0);
 	if (!pid) {
+		__u64 value = 23;
+		struct oneproject_gather req = {(uintptr_t)&value, 1, 0};
+		assert(ioctl(fd, ONEPROJECT_GATHER_RECIPE, &req) == 0);
+		assert(value == op_compute(&cfg.recipe, 23, cfg.rounds));
+		assert(pread(fd, &value, 8, 24*8) == 8);
+		assert(value == op_compute(&cfg.recipe, 24, cfg.rounds));
+		assert(close(fd) == 0);
 		assert(p[pp*11] == op_compute(&cfg.recipe, pp*11, cfg.rounds));
 		assert(munmap(p, bytes) == 0);
 		_exit(0);
 	}
+	assert(close(fd) == 0);
 	int status;
 	assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	assert(p[0] == op_compute(&cfg.recipe, 0, cfg.rounds));
