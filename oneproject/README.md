@@ -696,8 +696,8 @@ The existing device and zswap codec remain separate experiments.
   by the VM, and are recreated from the immutable recipe. No compression
   or swap backend is needed for recipe files. Explicit POSIX_FADV_DONTNEED
   discards eligible clean unmapped folios using normal invalidation,
-  draining deferred per-CPU LRU references before invalidation and
-  retrying after a global drain if the requested range remains cached.
+  retrying after a global drain of deferred per-CPU LRU references
+  if the requested range remains cached after initial invalidation.
   This is a best-effort hint; pinned, mapped, or busy pages can remain.
 * Each object has a unique inode, an independent recipe and a read-only
   descriptor. VMAs pin the file; the last file release frees the recipe

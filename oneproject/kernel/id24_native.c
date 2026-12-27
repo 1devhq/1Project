@@ -162,12 +162,10 @@ static int id24_fadvise(struct file *file, loff_t offset, loff_t len,
 	}
 	if (first > last)
 		return 0;
-	/* Like generic_fadvise, release deferred LRU-batch references first.
-	 * Retry only if pages in the requested range remain after the local
-	 * drain; remote CPUs may still hold batch references. Mapped, pinned
-	 * or busy folios remain eligible for normal reclaim later.
+	/* Try normal invalidation first. If pages remain, release deferred
+	 * LRU-batch references using the public global drain API and retry.
+	 * Mapped, pinned or busy folios may survive this best-effort hint.
 	 */
-	lru_add_drain();
 	invalidate_mapping_pages(mapping, first, last);
 	if (filemap_range_has_page(mapping, (loff_t)first << PAGE_SHIFT,
 				   ((loff_t)last + 1) * PAGE_SIZE - 1)) {
