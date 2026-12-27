@@ -30,7 +30,8 @@ common=(MODULES MODULE_UNLOAD DEBUG_KERNEL DEBUG_FS IKCONFIG IKCONFIG_PROC
     VIRTIO_CONSOLE VIRTIO_BLK VIRTIO_NET SCSI BLK_DEV_SD SCSI_VIRTIO
     FUSE_FS VIRTIO_FS NET_9P NET_9P_VIRTIO 9P_FS
     VSOCKETS VIRTIO_VSOCKETS SERIAL_8250 SERIAL_8250_CONSOLE
-    SWAP ZSWAP ZSWAP_DEFAULT_ON ZSWAP_COMPRESSOR_DEFAULT_ID24 CRYPTO_ID24 BLK_DEV_RAM)
+    SWAP ZSWAP ZSWAP_DEFAULT_ON ZSWAP_COMPRESSOR_DEFAULT_ID24 CRYPTO_ID24 BLK_DEV_RAM
+    ONEPROJECT_ID24_NATIVE)
 for sym in "${common[@]}"; do "${cfg[@]}" --enable "$sym"; done
 for compressor in DEFLATE LZO 842 LZ4 LZ4HC ZSTD; do
     "${cfg[@]}" --disable "ZSWAP_COMPRESSOR_DEFAULT_$compressor"
@@ -55,7 +56,7 @@ fi
 if [[ "$profile" != native ]]; then required+=(PROVE_LOCKING LOCKDEP); fi
 for sym in "${required[@]}" MODULES MODULE_UNLOAD IKCONFIG_PROC \
     DEBUG_FS MEMCG PSI VIRTIO_FS 9P_FS VIRTIO_MMIO VIRTIO_PCI \
-    ZSWAP ZSWAP_DEFAULT_ON ZSWAP_COMPRESSOR_DEFAULT_ID24 CRYPTO_ID24 BLK_DEV_RAM; do
+    ZSWAP ZSWAP_DEFAULT_ON ZSWAP_COMPRESSOR_DEFAULT_ID24 CRYPTO_ID24 BLK_DEV_RAM ONEPROJECT_ID24_NATIVE; do
     grep -qx "CONFIG_$sym=y" "$out/.config" || { echo "Required config unavailable: $sym" >&2; exit 1; }
 done
 "${kmake[@]}" -j"$jobs" bzImage modules
@@ -71,16 +72,17 @@ if [[ "$profile" != native ]]; then
     if [[ "$profile" == kcsan ]]; then prefix=__tsan_; fi
     grep -q "$prefix" <<<"$symbols" || { echo "Module sanitizer symbols absent: $prefix" >&2; exit 1; }
 fi
-make -C "$root/oneproject" test test-id24-codec .build/kernel_debug_stress .build/id24_native_test
+make -C "$root/oneproject" test test-id24-codec .build/kernel_debug_stress .build/id24_native_test .build/id24_recipe_test .build/libid24_sysbench.so
 echo "Guest command (run inside the VM):"
-echo "sudo python3 oneproject/bench/validate_native.py"
+echo "sudo python3 oneproject/bench/validate_recipe.py"
+echo "sudo python3 oneproject/bench/validate_native.py (separate zswap feature)"
 if [[ "$profile" != native ]]; then
     printf 'sudo python3 oneproject/bench/validate_debug.py --profile %q --module %q\n' \
         "$profile" "$out/id24/kernel/oneproject_memory.ko"
 fi
 if [[ "${2:-}" == --build-only ]]; then exit 0; fi
 cd "$root"
-args="log_buf_len=16M panic_on_warn=0 oops=panic panic=0 id24.profile=1"
+args="log_buf_len=16M panic_on_warn=0 oops=panic panic=0 id24.profile=1 id24_native.profile=1"
 if [[ "$profile" == kasan ]]; then args+=" kasan_multi_shot kmemleak=on"; fi
 # No host filesystem writes, bootloader changes, device passthrough or module install.
 exec vng -r "$out" --cpus 8 --memory 8G --cwd "$root" --append "$args"

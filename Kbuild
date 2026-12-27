@@ -117,4 +117,4 @@ obj-y			+= $(ARCH_DRIVERS)
 obj-$(CONFIG_DRM_HEADER_TEST)	+= include/
 
 
-obj-$(CONFIG_ONEPROJECT_ID24) += oneproject/kernel/
+obj-y += oneproject/kernel/

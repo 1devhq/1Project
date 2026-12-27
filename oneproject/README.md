@@ -676,3 +676,59 @@ bounds checks, and userspace integration harness compilation pass.
 Userspace ASan (leak checking unavailable under the local execution
 environment) and UBSan passed the codec cases. Full kernel compilation,
 transparent live pageout and kernel sanitizer tests remain unverified. No production or bare-metal deployment is claimed.
+
+### Native computation-on-demand memory — reclaimable recipe objects
+
+This is distinct from the automatic ID24 zswap codec. The new default
+ONEPROJECT_ID24_NATIVE=y builds the recipe engine into the kernel, not
+an external module. Its root-only control device creates unique,
+immutable, LSM-initialized anonymous file descriptors; the objects use
+ordinary Linux filemap VM operations and clean page-cache folios.
+The existing device and zswap codec remain separate experiments.
+
+* Create a recipe object using ONEPROJECT_CREATE_RECIPE_FD. No data
+  pages are allocated at object creation; only a bounded descriptor
+  and normal filesystem metadata are needed.
+* Read with ordinary read/pread or read-only MAP_SHARED mmap. Linux
+  filemap calls read_folio to materialize only needed pages (normal
+  file-cache behavior applies), with exact arithmetic and zero tail.
+* Clean folios carry no private backing-page reference, can be reclaimed
+  by the VM, and are recreated from the immutable recipe. No compression
+  or swap backend is needed for recipe files. Explicit POSIX_FADV_DONTNEED
+  discards eligible clean unmapped folios using normal invalidation.
+* Each object has a unique inode, an independent recipe and a read-only
+  descriptor. VMAs pin the file; the last file release frees the recipe
+  and logical accounting. The aggregate object budget is 1 GiB, separate
+  from the old device's mapping budget. Arbitrary writable anonymous
+  memory still uses the conventional allocator; Linux cannot infer an
+  arbitrary program's future data from a bare malloc or mmap request.
+
+Build from the host, then boot the disposable VM:
+
+    JOBS=14 bash oneproject/bench/build_debug_vm.sh native
+
+In the new guest from the checkout root:
+
+    sudo python3 oneproject/bench/validate_recipe.py
+
+The runner first tests ordinary read/pread, exact sparse readback,
+initial zero resident pages, cache discard and regeneration, bounds,
+permissions, distinct recipes and fork/close lifetime. It then uses the
+installed, unmodified Sysbench executable with a LuaJIT/C custom workload
+for three modes: eager ordinary RAM, native recipe file, and direct
+userspace recompute. All modes perform identical deterministic reads and
+checksum verification on fresh 128 MiB logical arrays. Sequential/random
+patterns and zero/16 mixing rounds are compared over multiple runs;
+reported times include initialization, access, and cleanup. This measures
+ID24's actual intended workload, not the stock Sysbench memory test's
+already-materialized arbitrary buffer. Profiling counters are enabled in
+this validation guest and add some cost; do not overstate speed results.
+
+For a quick integration-only run use --validate-only; for one manual
+Sysbench case, from the repository root:
+
+    sudo sysbench oneproject/bench/id24_sysbench.lua --threads=1 --events=5 --time=0 --id24-mode=native --id24-mib=128 --id24-pattern=sequential --id24-rounds=16 run
+
+The harness and userspace C helper compile locally; eager/direct
+reference checks pass. The new built-in kernel, live page-cache reclaim,
+Sysbench Lua execution and native performance still require guest tests.

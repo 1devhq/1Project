@@ -126,3 +126,9 @@ test-id24-codec: $(BUILD)/id24_codec_test
 
 $(BUILD)/id24_native_test: tests/id24_native_test.c | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ $<
+
+$(BUILD)/id24_recipe_test: tests/id24_recipe_test.c include/id24_native.h include/recipe_v5.h include/recipe.h runtime/cache.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
+
+$(BUILD)/libid24_sysbench.so: bench/id24_sysbench.c include/id24_native.h include/recipe_v5.h include/recipe.h runtime/cache.h | $(BUILD)
+	$(CC) $(CFLAGS) -fPIC -shared -o $@ $<

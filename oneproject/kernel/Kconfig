@@ -12,3 +12,14 @@ config ONEPROJECT_ID24
 	  Access is restricted by the device's root-only permissions.
 	  The interface is experimental; use a disposable test VM.
 	  Say N unless you are explicitly testing this research feature.
+
+config ONEPROJECT_ID24_NATIVE
+	bool "The 1Project native computation-on-demand memory"
+	depends on MMU
+	default y
+	help
+	  Built-in immutable recipe-backed files using the normal Linux
+	  page cache. Generate clean folios only on read or fault and
+	  let the VM reclaim and reconstruct them without swap I/O.
+	  The root-only control device returns ordinary read-only file
+	  descriptors. Normal anonymous memory semantics are unchanged.
