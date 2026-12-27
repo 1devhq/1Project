@@ -222,3 +222,61 @@ load, not a universal speedup or results measured on the Ryzen 9800X3D.
 The original tests plus adaptive differential, budget, bounds, hot-window
 promotion/retirement, bypass recovery, and overflow checks passed. ASan
 and UBSan passed (leak detection disabled in the test environment).
+
+## ID24 v0.4 — low-overhead adaptive userspace candidate
+
+The v0.2 cache and v0.3 adaptive source remain unchanged. The v0.4 engine
+in `runtime/adaptive_v4.c` implements the same API and allocation contract,
+and is linked separately. It is not yet the kernel implementation.
+
+- Interleave eight independent nonlinear mixer chains for batch generation.
+- Recognize a sustained sequential stream before populating an aligned
+  64-value block; otherwise generate only the requested value. Partial final
+  blocks are bounded by the recipe count.
+- Inspect locality every 1024 reads (with an overall 4096-read window);
+  promote concentrated reusable ranges early, but avoid promoting a transient
+  sequential scan. Retire hot ranges after 1024 consecutive misses or a
+  low-hit window.
+- Enter bypass sooner on wide low-reuse traces and reprobe after 8192 reads.
+- Batch direct range evaluation, retaining the affine fast path.
+
+Run `make -C oneproject test` and
+`make -C oneproject bench-v4 BENCH_TRIALS=5`. The latter compares all five
+original workloads, with identical inputs, compiler settings and checksums,
+rotating fresh-process execution order. It returns failure if any v0.4 median
+access time fails to beat v0.2 or final allocation exceeds v0.2.
+
+Five-trial medians (ms), GCC 14.2.0, -O2, shared AMD EPYC 9V74 development host,
+200000 reads, same workload sizes and budgets as v0.3:
+
+| Workload | Eager | v0.2 | v0.3 | v0.4 | Direct |
+|---|---:|---:|---:|---:|---:|
+| Affine random | 4.024 | 57.525 | 1.086 | 1.076 | 0.408 |
+| Mixed hot | 0.558 | 2.591 | 2.806 | 2.219 | 9.219 |
+| Mixed sequential | 0.432 | 8.779 | 9.734 | 5.493 | 9.121 |
+| Mixed random | 2.648 | 3452.577 | 10.736 | 10.080 | 9.562 |
+| Mixed phased | 2.336 | 2270.378 | 11.179 | 8.263 | 9.600 |
+
+All five access-phase medians beat v0.2 and v0.3 in this run.
+The near-tie on affine access is within likely measurement noise.
+Final requested allocation is 192 bytes for affine (99.982% below v0.2's
+1,052,768 bytes), 810,824 bytes for hot and 549,056 bytes for the other
+mixed workloads. The extra 16 bytes relative to v0.3's base descriptor
+track streaming; the strict allocation upper bound stays 1,048,576 bytes.
+Final allocation is not peak allocation; the reported process high-water
+RSS may inherit the Python launcher's high-water mark and is not evidence
+of memory superiority. Eager accesses exclude its potentially expensive
+initialization. Direct remains faster on some workloads.
+
+All original runtime tests passed on clean rebuild, as did v0.4's separate
+full-array oracle, streaming, mixed ranges, tail-block and budget tests.
+ASan and UBSan passed both v0.4 suites with leak detection disabled.
+LeakSanitizer with detection enabled failed to initialize in the development
+sandbox (ptrace restriction); leak freedom is not certified. No kernel
+code, kernel configuration, or existing kernel version is changed.
+Hardware counters, tail latency, real workload performance and Ryzen
+9800X3D validation are outstanding. Raw measurements:
+`bench/v4-development-results.txt`.
+
+AI-assisted userspace development; human review is required before promotion
+or DCO sign-off.

@@ -15,6 +15,8 @@ test: $(BUILD)/recipe_test $(BUILD)/memory_test
 	$(BUILD)/recipe_test
 	$(BUILD)/cache_test
 	$(BUILD)/adaptive_test
+	$(BUILD)/adaptive_v4_test
+	$(BUILD)/adaptive_v4_extra_test
 module:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" modules
 integration: $(BUILD)/memory_test
@@ -60,3 +62,15 @@ bench-matrix: $(BUILD)/memory_bench
 			$(BUILD)/memory_bench $$mode 16777216 200000 256 random 0; \
 		done; \
 	done
+
+# v0.4 is a separate userspace engine; retain v0.2/v0.3 binaries unchanged.
+$(BUILD)/memory_bench_v4: bench/memory_bench.c runtime/cache.c runtime/cache.h runtime/adaptive_v4.c runtime/adaptive.h include/recipe.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ bench/memory_bench.c runtime/cache.c runtime/adaptive_v4.c
+$(BUILD)/adaptive_v4_test: tests/adaptive_test.c runtime/adaptive_v4.c runtime/adaptive.h runtime/cache.h include/recipe.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/adaptive_test.c runtime/adaptive_v4.c
+$(BUILD)/adaptive_v4_extra_test: tests/adaptive_v4_test.c runtime/adaptive_v4.c runtime/adaptive.h runtime/cache.h include/recipe.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/adaptive_v4_test.c runtime/adaptive_v4.c
+test: $(BUILD)/adaptive_v4_test $(BUILD)/adaptive_v4_extra_test
+.PHONY: bench-v4
+bench-v4: $(BUILD)/memory_bench $(BUILD)/memory_bench_v4
+	python3 bench/compare_v4.py $(BUILD) $(BENCH_TRIALS)
