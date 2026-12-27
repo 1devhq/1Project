@@ -280,3 +280,88 @@ Hardware counters, tail latency, real workload performance and Ryzen
 
 AI-assisted userspace development; human review is required before promotion
 or DCO sign-off.
+
+## ID24 v0.5 — fast dispatch and opt-in in-tree kernel evaluator
+
+The v0.2, v0.3 and v0.4 userspace engines remain unchanged. The independent
+`runtime/adaptive_v5.c` adds affine and resident hot/stream hit fast paths,
+four independent scalar mixer chains, cache-line/block-aligned hot windows,
+and sparse sampling of bypass traffic to detect renewed locality without
+probing the cache on every read. Allocation remains bounded by the caller's
+budget. The shared `include/recipe_v5.h` is a bounded integer evaluator,
+not arbitrary executable input.
+
+Fresh five-trial medians (ms), GCC 14.2.0 -O2, AMD EPYC 9V74 shared host,
+same five workloads, 200000 reads, rotating process order:
+
+| Workload | Eager | v0.2 | v0.3 | v0.4 | v0.5 | Direct |
+|---|---:|---:|---:|---:|---:|---:|
+| Affine random | 3.758 | 60.429 | 1.085 | 1.118 | 0.695 | 0.419 |
+| Mixed hot | 0.606 | 2.598 | 2.849 | 2.346 | 2.099 | 9.440 |
+| Mixed sequential | 0.432 | 10.670 | 12.122 | 7.812 | 6.094 | 9.330 |
+| Mixed random | 3.123 | 3686.877 | 14.053 | 11.172 | 10.330 | 10.251 |
+| Mixed phased | 2.219 | 2322.203 | 10.621 | 9.424 | 9.120 | 9.950 |
+
+All five medians beat all three historical engines in this run. The
+phased margin versus v0.4 is small and needs target-hardware confirmation.
+These are access timings, excluding eager initialization; neither tail
+latency nor production-workload superiority has been established. Raw
+measurements: `bench/v5-development-results.txt`.
+
+Final requested allocation: 192 B affine, 811200 B hot, 549056 B sequential
+and random, 810176 B phased. All are below v0.2's 1052768 B.
+v0.3 has a 16 B smaller descriptor; v0.4 used 376 B less in hot and
+261120 B less at the sampled phased endpoint (v0.5 retains a hot window).
+This is a time-memory tradeoff, not absolute superiority in every metric.
+The maximum allocation budget stays at 1048576 B. RSS values may inherit
+the host Python process high-water mark; do not interpret those as exact
+runtime or kernel-owned memory.
+
+Reproduce in a sparse checkout:
+
+    make -C oneproject test
+    make -C oneproject bench-v5 BENCH_TRIALS=5
+
+The gate checks every median against v0.2/v0.3/v0.4 and checks final
+allocation against v0.2. Correctness tests, shared evaluator comparison with
+the serial oracle over all 0–64 rounds, ASan/UBSan (leak detection disabled),
+and explicit malloc/calloc/free balance and allocation-failure tests passed.
+The allocation wrapper is not a replacement for LeakSanitizer; LSan cannot
+initialize under this environment's ptrace restriction.
+
+### Kernel source integration (not yet validated)
+
+The root Kconfig and Kbuild now expose `CONFIG_ONEPROJECT_ID24` (tristate,
+default N). It can be built in or built as one module. The existing
+`oneproject_memory` implementation is upgraded in place, so there is no
+second competing device. The original affine ioctl remains compatible.
+The new `ONEPROJECT_SET_RECIPE_V5` ioctl accepts the fixed recipe,
+0–64 mixer rounds and a zero reserved field. Each mapping snapshots its
+config, and each demand fault materializes one read-only, zero-padded page
+using the same scalar batch evaluator. Existing root-only device permission,
+mapping-size bound, and accounting are retained.
+
+The userspace dynamic sparse/hot/bypass policy is **not** installed as a
+global VM policy: ordinary mapped loads do not provide a per-read policy hook.
+The kernel integration ports the evaluator and fault materialization only;
+resident pages are not automatically evicted or regenerated under explicit
+budget pressure. No change to default Linux memory behavior is intended.
+
+No matching kernel headers or build tree are available in the development
+environment. The kernel source has not been compiled or boot-tested; only
+the userspace oracle and integration/benchmark executables were compiled.
+Keep CONFIG_ONEPROJECT_ID24=N on daily kernels until disposable VM testing.
+For a VM with the full matching kernel tree and normal signing policy, the
+existing module instructions apply, followed by:
+
+    make -C oneproject integration-v5
+    make -C oneproject bench-kernel-v5
+
+Run the latter two commands with access to the root-only test device.
+The kernel benchmark reports first-touch and repeated resident-read
+timings separately and validates checksums. Do not change host Secure Boot,
+module-signing, permission or other security settings for this experiment.
+Kernel promotion and assembly work remain gated on actual test evidence.
+
+AI-assisted source; human review required before any kernel deployment or
+DCO sign-off.

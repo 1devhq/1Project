@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Experimental computation-on-demand memory; read-only affine u64 recipes.
+ * Experimental computation-on-demand memory; read-only fixed u64 recipes (ID24 v0.5).
  * No changes to the normal kernel allocators, scheduler, or existing file ABI.
  */
 #include <linux/fs.h>
@@ -12,16 +12,16 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-#include "../include/recipe.h"
+#include "../include/recipe_v5.h"
 
 struct op_file {
 	struct mutex lock;
-	struct oneproject_recipe recipe;
+	struct oneproject_recipe_v5 config;
 };
 
 struct op_mapping {
 	struct kref ref;
-	struct oneproject_recipe recipe;
+	struct oneproject_recipe_v5 config;
 };
 
 static void op_mapping_free(struct kref *ref)
@@ -49,7 +49,7 @@ static vm_fault_t op_fault(struct vm_fault *vmf)
 {
 	struct op_mapping *m = vmf->vma->vm_private_data;
 	const __u64 per_page = PAGE_SIZE / sizeof(__u64);
-	__u64 pages = DIV_ROUND_UP_ULL(m->recipe.count, per_page);
+	__u64 pages = DIV_ROUND_UP_ULL(m->config.recipe.count, per_page);
 	struct page *page;
 	void *data;
 	vm_fault_t ret;
@@ -60,8 +60,8 @@ static vm_fault_t op_fault(struct vm_fault *vmf)
 	if (!page)
 		return VM_FAULT_OOM;
 	data = kmap_local_page(page);
-	oneproject_fill(&m->recipe, (__u64)vmf->pgoff * per_page,
-			data, per_page);
+	oneproject_fill_v5(&m->config.recipe, (__u64)vmf->pgoff * per_page,
+			   data, per_page, m->config.rounds);
 	kunmap_local(data);
 	ret = vmf_insert_page(vmf->vma, vmf->address, page);
 	put_page(page);
@@ -94,18 +94,28 @@ static int op_release(struct inode *inode, struct file *file)
 static long op_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct op_file *f = file->private_data;
-	struct oneproject_recipe recipe;
+	struct oneproject_recipe_v5 config = { 0 };
 
-	if (cmd != ONEPROJECT_SET_RECIPE)
+	switch (cmd) {
+	case ONEPROJECT_SET_RECIPE:
+		if (copy_from_user(&config.recipe, (void __user *)arg,
+				   sizeof(config.recipe)))
+			return -EFAULT;
+		break;
+	case ONEPROJECT_SET_RECIPE_V5:
+		if (copy_from_user(&config, (void __user *)arg, sizeof(config)))
+			return -EFAULT;
+		break;
+	default:
 		return -ENOTTY;
-	if (copy_from_user(&recipe, (void __user *)arg, sizeof(recipe)))
-		return -EFAULT;
-	if (!recipe.count ||
-	    recipe.count > ONEPROJECT_MAX_BYTES / sizeof(__u64))
+	}
+	if (!config.recipe.count ||
+	    config.recipe.count > ONEPROJECT_MAX_BYTES / sizeof(__u64) ||
+	    config.rounds > ONEPROJECT_V5_MAX_ROUNDS || config.reserved)
 		return -EINVAL;
 
 	mutex_lock(&f->lock);
-	f->recipe = recipe;
+	f->config = config;
 	mutex_unlock(&f->lock);
 	return 0;
 }
@@ -125,10 +135,10 @@ static int op_mmap(struct file *file, struct vm_area_struct *vma)
 	if (!m)
 		return -ENOMEM;
 	mutex_lock(&f->lock);
-	m->recipe = f->recipe;
+	m->config = f->config;
 	mutex_unlock(&f->lock);
 
-	pages = DIV_ROUND_UP_ULL(m->recipe.count, PAGE_SIZE / sizeof(__u64));
+	pages = DIV_ROUND_UP_ULL(m->config.recipe.count, PAGE_SIZE / sizeof(__u64));
 	if (!length || vma->vm_pgoff >= pages ||
 	    length > pages - vma->vm_pgoff) {
 		kfree(m);
@@ -160,4 +170,5 @@ static struct miscdevice op_device = {
 
 module_misc_device(op_device);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("The 1Project experimental computation-on-demand memory");
+MODULE_DESCRIPTION("The 1Project ID24 v0.5 experimental computation-on-demand memory");
+

@@ -17,6 +17,10 @@ test: $(BUILD)/recipe_test $(BUILD)/memory_test
 	$(BUILD)/adaptive_test
 	$(BUILD)/adaptive_v4_test
 	$(BUILD)/adaptive_v4_extra_test
+	$(BUILD)/adaptive_v5_test
+	$(BUILD)/adaptive_v5_extra_test
+	$(BUILD)/kernel_v5_test --oracle-only
+	$(BUILD)/adaptive_v5_alloc_test
 module:
 	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" modules
 integration: $(BUILD)/memory_test
@@ -74,3 +78,27 @@ test: $(BUILD)/adaptive_v4_test $(BUILD)/adaptive_v4_extra_test
 .PHONY: bench-v4
 bench-v4: $(BUILD)/memory_bench $(BUILD)/memory_bench_v4
 	python3 bench/compare_v4.py $(BUILD) $(BENCH_TRIALS)
+
+# v0.5 leaves historical userspace sources and benchmark workloads unchanged.
+$(BUILD)/memory_bench_v5: bench/memory_bench.c runtime/cache.c runtime/cache.h runtime/adaptive_v5.c runtime/adaptive.h include/recipe.h include/recipe_v5.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ bench/memory_bench.c runtime/cache.c runtime/adaptive_v5.c
+$(BUILD)/adaptive_v5_test: tests/adaptive_test.c runtime/adaptive_v5.c runtime/adaptive.h runtime/cache.h include/recipe.h include/recipe_v5.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/adaptive_test.c runtime/adaptive_v5.c
+$(BUILD)/adaptive_v5_extra_test: tests/adaptive_v4_test.c runtime/adaptive_v5.c runtime/adaptive.h runtime/cache.h include/recipe.h include/recipe_v5.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/adaptive_v4_test.c runtime/adaptive_v5.c
+$(BUILD)/kernel_v5_test: tests/kernel_v5_test.c include/recipe.h include/recipe_v5.h runtime/cache.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
+test: $(BUILD)/adaptive_v5_test $(BUILD)/adaptive_v5_extra_test $(BUILD)/kernel_v5_test
+.PHONY: bench-v5 integration-v5
+bench-v5: $(BUILD)/memory_bench $(BUILD)/memory_bench_v4 $(BUILD)/memory_bench_v5
+	python3 bench/compare_v5.py $(BUILD) $(BENCH_TRIALS)
+integration-v5: $(BUILD)/kernel_v5_test
+	$(BUILD)/kernel_v5_test
+$(BUILD)/adaptive_v5_alloc_test: tests/adaptive_v5_alloc_test.c runtime/adaptive_v5.c runtime/adaptive.h runtime/cache.h include/recipe.h include/recipe_v5.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/adaptive_v5_alloc_test.c runtime/adaptive_v5.c -Wl,--wrap=malloc,--wrap=calloc,--wrap=free
+test: $(BUILD)/adaptive_v5_alloc_test
+$(BUILD)/kernel_v5_bench: bench/kernel_v5_bench.c include/recipe.h include/recipe_v5.h runtime/cache.h | $(BUILD)
+	$(CC) $(CFLAGS) -o $@ $<
+.PHONY: bench-kernel-v5
+bench-kernel-v5: $(BUILD)/kernel_v5_bench
+	$(BUILD)/kernel_v5_bench
