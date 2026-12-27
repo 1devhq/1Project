@@ -518,9 +518,15 @@ not all CPU/TLB/OS faults or permanent zero faults after mprotect/fork/
 reclamation. The fallback remains available. The 1 GiB aggregate logical
 reservation and read-only/zero-tail guarantees remain.
 
-Partial mmap failure handling follows the target mm/vma.c error path:
-it zaps partially installed PTEs and invokes the mapping close callback
-to release backing and reservation, then frees the VMA. The VM-only
+v0.5.3.1 explicitly rolls back unpublished mappings when prepopulation
+fails. The first v0.5.3 guest run passed normal modes but failed the
+maximum-size reservation check after injected errors. The driver now
+detaches private state and releases its backing references and logical
+reservation before returning the error, rather than relying on a close
+callback that might not run. Any inserted PTEs retain independent page
+references until the core mmap failure path removes them. A subsequent
+close callback is harmless. The runner also verifies zero reserved bytes
+after correctness and stress runs, and checks the injected PTE count. The VM-only
 prepopulate_fail_after=3 load option intentionally fails after three
 installed PTEs on larger eligible mappings. The test performs sixteen
 failures then reserves the entire 1 GiB as a lazy mapping to detect a

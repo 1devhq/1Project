@@ -217,6 +217,8 @@ static void prepop_failure_test(void)
 		assert(mmap(NULL, ps*8, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED &&
 		       errno == ENOMEM);
 	void *p = mmap(NULL, ONEPROJECT_MAX_BYTES, PROT_READ, MAP_SHARED, fd, 0);
+	if (p == MAP_FAILED)
+		perror("full lazy reservation after injected prepopulation failures");
 	assert(p != MAP_FAILED);
 	assert(munmap(p, ONEPROJECT_MAX_BYTES) == 0);
 	p = mmap(NULL, ps, PROT_READ, MAP_SHARED, fd, 0);

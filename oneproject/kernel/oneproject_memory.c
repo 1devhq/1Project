@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Experimental computation-on-demand memory; read-only fixed u64 recipes (ID24 v0.5.3).
+ * Experimental computation-on-demand memory; read-only fixed u64 recipes (ID24 v0.5.3.1).
  * No changes to the normal kernel allocators, scheduler, or existing file ABI.
  */
 #include <linux/atomic.h>
@@ -62,6 +62,8 @@ static atomic64_t op_stage_ns[OP_STAGES];
 static atomic64_t op_generated, op_reused, op_races, op_prefetched;
 static atomic64_t op_batch_candidates, op_batch_faults;
 static atomic64_t op_prepop_pages, op_prepop_mappings;
+/* Global logical mapping reservation, including unpublished mappings. */
+static atomic64_t op_reserved_bytes = ATOMIC64_INIT(0);
 
 static inline u64 op_clock(void)
 {
@@ -81,7 +83,7 @@ static int op_stats_get(char *buffer, const struct kernel_param *kp)
 	int n = 0, i;
 
 	n += scnprintf(buffer + n, PAGE_SIZE - n,
-		       "generated=%lld reused=%lld races=%lld prefetched=%lld batch_candidates=%lld batch_faults=%lld prepop_pages=%lld prepop_mappings=%lld\n",
+		       "generated=%lld reused=%lld races=%lld prefetched=%lld batch_candidates=%lld batch_faults=%lld prepop_pages=%lld prepop_mappings=%lld reserved_bytes=%lld\n",
 		       (long long)atomic64_read(&op_generated),
 		       (long long)atomic64_read(&op_reused),
 		       (long long)atomic64_read(&op_races),
@@ -89,7 +91,8 @@ static int op_stats_get(char *buffer, const struct kernel_param *kp)
 		       (long long)atomic64_read(&op_batch_candidates),
 		       (long long)atomic64_read(&op_batch_faults),
 		       (long long)atomic64_read(&op_prepop_pages),
-		       (long long)atomic64_read(&op_prepop_mappings));
+		       (long long)atomic64_read(&op_prepop_mappings),
+		       (long long)atomic64_read(&op_reserved_bytes));
 	for (i = 0; i < OP_STAGES; i++)
 		n += scnprintf(buffer + n, PAGE_SIZE - n, "%s calls=%lld ns=%lld\n",
 			       op_stage_names[i],
@@ -106,9 +109,6 @@ struct op_file {
 	struct mutex lock;
 	struct oneproject_recipe_v5 config;
 };
-
-/* Reserve logical mapping bytes globally; no eager data allocation. */
-static atomic64_t op_reserved_bytes = ATOMIC64_INIT(0);
 
 struct op_mapping {
 	struct kref ref;
@@ -178,7 +178,9 @@ static void op_vma_close(struct vm_area_struct *vma)
 {
 	struct op_mapping *m = vma->vm_private_data;
 
-	kref_put(&m->ref, op_mapping_free);
+	/* Failed mmap may already have detached and released its private state. */
+	if (m)
+		kref_put(&m->ref, op_mapping_free);
 }
 
 static vm_fault_t op_fault_v51(struct vm_fault *vmf)
@@ -501,8 +503,9 @@ static long op_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 /* Called with mmap write lock, before the mapping is returned to userspace.
  * vm_insert_pages() gives each PTE its own ref and batches page-table
  * locking. The mapping retains backing refs for fork or later re-faults.
- * On error, the target kernel's mmap error path zaps the partial VMA,
- * calls op_vma_close(), and then releases the VMA (mm/vma.c).
+ * On error, op_mmap releases the mapping-owned refs and reservation.
+ * The core mmap error path tears down partially installed PTEs; those
+ * PTEs own independent page refs until that teardown.
  */
 static int op_prepopulate(struct op_mapping *m, struct vm_area_struct *vma)
 {
@@ -555,6 +558,7 @@ static int op_mmap(struct file *file, struct vm_area_struct *vma)
 	struct op_mapping *m;
 	unsigned long length = (vma->vm_end - vma->vm_start) >> PAGE_SHIFT;
 	__u64 pages;
+	int ret;
 
 	if (!(vma->vm_flags & VM_SHARED) ||
 	    (vma->vm_flags & (VM_WRITE | VM_EXEC)))
@@ -595,8 +599,20 @@ static int op_mmap(struct file *file, struct vm_area_struct *vma)
 	vma->vm_ops = &op_vm_ops;
 	vma->vm_private_data = m;
 	if (prepopulate && (vma->vm_flags & VM_READ) &&
-	    m->reserved_bytes <= ((u64)min(prepopulate_limit_mib, 1024U) << 20))
-		return op_prepopulate(m, vma);
+	    m->reserved_bytes <= ((u64)min(prepopulate_limit_mib, 1024U) << 20)) {
+		ret = op_prepopulate(m, vma);
+		if (ret) {
+			/*
+			 * A failed mmap never publishes this VMA. Do not rely
+			 * on the core invoking our close callback on failure.
+			 * Detach first so a subsequent close cannot double-put.
+			 * Inserted PTEs retain their own refs until core teardown.
+			 */
+			vma->vm_private_data = NULL;
+			kref_put(&m->ref, op_mapping_free);
+			return ret;
+		}
+	}
 	return 0;
 }
 
@@ -620,6 +636,6 @@ static struct miscdevice op_device = {
 
 module_misc_device(op_device);
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.5.3");
-MODULE_DESCRIPTION("The 1Project ID24 v0.5.3 experimental computation-on-demand memory");
+MODULE_VERSION("0.5.3.1");
+MODULE_DESCRIPTION("The 1Project ID24 v0.5.3.1 experimental computation-on-demand memory");
 

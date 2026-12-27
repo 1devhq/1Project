@@ -34,6 +34,15 @@ def benchmark(case):
     return tuple(field(k) for k in ("init", "access", "total", "mapped"))
 
 
+def assert_released():
+    stats = (SYS / "parameters/profile_stats").read_text()
+    print(stats, end="", flush=True)
+    reserved = re.search(r"\breserved_bytes=(\d+)", stats)
+    if not reserved or int(reserved.group(1)) != 0:
+        raise RuntimeError("logical reservation was not fully released")
+    return stats
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trials", type=int, default=5)
@@ -52,9 +61,16 @@ def main():
         print(f"CORRECTNESS {mode}", flush=True)
         with loaded(mode):
             run(BUILD / "kernel_v5_test")
+            assert_released()
     with loaded("prepop_fail", profile=True):
-        run(BUILD / "kernel_v5_test", "--prepop-failure")
-        print((SYS / "parameters/profile_stats").read_text(), end="", flush=True)
+        try:
+            run(BUILD / "kernel_v5_test", "--prepop-failure")
+        finally:
+            print((SYS / "parameters/profile_stats").read_text(), end="", flush=True)
+        stats = assert_released()
+        if not re.search(r"\bprepop_pages=49\b", stats) or not re.search(r"\bprepop_mappings=1\b", stats):
+            raise RuntimeError("partial-insertion failure injection did not exercise expected PTEs")
+        print("RESERVATION ROLLBACK: PASS", flush=True)
 
     results = defaultdict(lambda: defaultdict(list))
     for i in range(args.trials):
@@ -89,6 +105,7 @@ def main():
     for i in range(args.stress):
         with loaded("prepop"):
             run(BUILD / "kernel_v5_test")
+            assert_released()
         print(f"STRESS CYCLE {i+1}/{args.stress}: PASS", flush=True)
     print("v0.5.3 zero-fault and integration gates passed; inspect guest dmesg.", flush=True)
 
