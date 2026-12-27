@@ -365,3 +365,52 @@ Kernel promotion and assembly work remain gated on actual test evidence.
 
 AI-assisted source; human review required before any kernel deployment or
 DCO sign-off.
+
+
+### ID24 v0.5.1 — kernel stability and shared fault backing
+
+The userspace v0.5 engine is unchanged. The experimental device now retains
+one immutable generated page per page index within each mapping lifetime.
+Forked, split and moved VMAs sharing that mapping reuse its XArray-backed
+pages; independently created mappings remain isolated. Concurrent faults
+publish only fully initialized pages, use the winner's page, and release
+losing allocations. Full pages skip redundant explicit zeroing; the
+unwritten suffix of partial pages is explicitly zeroed before publication.
+A pinned VMA reference protects the page index and retained page references
+until final teardown. The legacy ioctl and root-only device mode remain.
+
+A **1 GiB aggregate logical mapping reservation limit** now rejects additional
+mappings with ENOMEM instead of allowing unlimited concurrent reservation.
+It is a conservative bound on retained recipe data, not a total RSS or
+physical memory guarantee. There is additional page-table/XArray/kernel
+metadata and there may be transient duplicate candidates from racing faults.
+Reservations and backing pages are retained until the last related VMA
+closes, even after partial unmapping; they are not automatically reclaimed.
+This can use more memory than v0.5 after partial unmapping or PTE discard.
+It does not change global Linux memory management. The extra XArray lookup
+and publication may make first-touch accesses slower; the expected benefit
+is avoiding recomputation on shared or repeated faults, not faster resident
+loads. Performance remains unmeasured until a live kernel test.
+
+The module build detects CONFIG_CC_IS_CLANG and selects LLVM=1 when no
+explicit compiler/toolchain override is supplied; LLVM=1 can also be passed
+manually on CachyOS. Keep the same supported compiler as the target kernel.
+The integration test now exercises unconfigured/invalid requests, offsets,
+read-only enforcement, eight concurrent readers, forked mappings, fd
+closure, VMA splits, and aggregate reservation rejection/release. The
+benchmark also compares first parent PTE faults on fresh versus
+child-materialized backing. Run in an isolated VM with matching headers:
+
+    make -C oneproject test
+    make -C oneproject module LLVM=1
+    make -C oneproject .build/kernel_v5_bench
+    sudo insmod oneproject/kernel/oneproject_memory.ko
+    sudo oneproject/.build/kernel_v5_test
+    sudo oneproject/.build/kernel_v5_bench
+    sudo rmmod oneproject_memory
+
+Only use LLVM=1 for a Clang-built kernel. Preserve the VM's signing policy.
+The userspace tests and compilation of the extended harness pass on the
+development host; kernel compilation and live integration are still
+outstanding. This is not a production-ready or verified system-wide memory
+policy. Do not deploy it to a daily kernel yet.

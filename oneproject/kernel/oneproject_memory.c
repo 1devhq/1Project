@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Experimental computation-on-demand memory; read-only fixed u64 recipes (ID24 v0.5).
+ * Experimental computation-on-demand memory; read-only fixed u64 recipes (ID24 v0.5.1).
  * No changes to the normal kernel allocators, scheduler, or existing file ABI.
  */
+#include <linux/atomic.h>
+#include <linux/compat.h>
 #include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/kref.h>
@@ -11,7 +13,9 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/xarray.h>
 #include "../include/recipe_v5.h"
 
 struct op_file {
@@ -19,15 +23,42 @@ struct op_file {
 	struct oneproject_recipe_v5 config;
 };
 
+/* Reserve logical mapping bytes globally; no eager data allocation. */
+static atomic64_t op_reserved_bytes = ATOMIC64_INIT(0);
+
 struct op_mapping {
 	struct kref ref;
 	struct oneproject_recipe_v5 config;
+	struct xarray pages;
+	unsigned long first_page;
+	unsigned long nr_pages;
+	u64 reserved_bytes;
 };
+
+static bool op_reserve(u64 bytes)
+{
+	s64 old, new;
+
+	do {
+		old = atomic64_read(&op_reserved_bytes);
+		if (bytes > ONEPROJECT_MAX_BYTES - (u64)old)
+			return false;
+		new = old + bytes;
+	} while (atomic64_cmpxchg(&op_reserved_bytes, old, new) != old);
+	return true;
+}
 
 static void op_mapping_free(struct kref *ref)
 {
 	struct op_mapping *m = container_of(ref, struct op_mapping, ref);
+	unsigned long index;
+	struct page *page;
 
+	/* Entries are immutable and no fault can outlive the last VMA ref. */
+	xa_for_each(&m->pages, index, page)
+		put_page(page);
+	xa_destroy(&m->pages);
+	atomic64_sub(m->reserved_bytes, &op_reserved_bytes);
 	kfree(m);
 }
 
@@ -49,23 +80,54 @@ static vm_fault_t op_fault(struct vm_fault *vmf)
 {
 	struct op_mapping *m = vmf->vma->vm_private_data;
 	const __u64 per_page = PAGE_SIZE / sizeof(__u64);
-	__u64 pages = DIV_ROUND_UP_ULL(m->config.recipe.count, per_page);
 	struct page *page;
-	void *data;
-	vm_fault_t ret;
+	void *data, *old;
+	__u64 filled;
 
-	if (vmf->pgoff >= pages)
+	if (vmf->pgoff < m->first_page ||
+	    vmf->pgoff - m->first_page >= m->nr_pages)
 		return VM_FAULT_SIGBUS;
-	page = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+
+	/*
+	 * A mapping and its inherited/split VMAs share immutable pages.
+	 * Entries are never evicted while a VMA reference exists. This makes
+	 * the lookup safe without an additional page reference or mutex.
+	 */
+	page = xa_load(&m->pages, vmf->pgoff);
+	if (page)
+		return vmf_insert_page(vmf->vma, vmf->address, page);
+
+	page = alloc_page(GFP_KERNEL_ACCOUNT);
 	if (!page)
 		return VM_FAULT_OOM;
 	data = kmap_local_page(page);
-	oneproject_fill_v5(&m->config.recipe, (__u64)vmf->pgoff * per_page,
-			   data, per_page, m->config.rounds);
+	filled = oneproject_fill_v5(&m->config.recipe,
+				    (__u64)vmf->pgoff * per_page,
+				    data, per_page, m->config.rounds);
+	/*
+	 * Every byte is initialized before publication, including partial
+	 * final pages. Full pages need no separate explicit zero pass.
+	 */
+	memset((__u64 *)data + filled, 0,
+	       PAGE_SIZE - filled * sizeof(__u64));
 	kunmap_local(data);
-	ret = vmf_insert_page(vmf->vma, vmf->address, page);
-	put_page(page);
-	return ret;
+
+	/*
+	 * Publish only completely initialized pages. A racing loser drops
+	 * its candidate and uses the already published immutable page.
+	 */
+	old = xa_cmpxchg(&m->pages, vmf->pgoff, NULL, page,
+			 GFP_KERNEL_ACCOUNT);
+	if (xa_is_err(old)) {
+		put_page(page);
+		return VM_FAULT_OOM;
+	}
+	if (old) {
+		put_page(page);
+		page = old;
+	}
+	/* The XArray owns the allocation ref; the PTE gets its own ref. */
+	return vmf_insert_page(vmf->vma, vmf->address, page);
 }
 
 static const struct vm_operations_struct op_vm_ops = {
@@ -145,6 +207,14 @@ static int op_mmap(struct file *file, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
+	m->first_page = vma->vm_pgoff;
+	m->nr_pages = length;
+	m->reserved_bytes = (u64)length << PAGE_SHIFT;
+	if (!op_reserve(m->reserved_bytes)) {
+		kfree(m);
+		return -ENOMEM;
+	}
+	xa_init(&m->pages);
 	kref_init(&m->ref);
 	vm_flags_clear(vma, VM_MAYWRITE | VM_MAYEXEC);
 	vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
@@ -158,6 +228,9 @@ static const struct file_operations op_fops = {
 	.open = op_open,
 	.release = op_release,
 	.unlocked_ioctl = op_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
 	.mmap = op_mmap,
 };
 
@@ -170,5 +243,6 @@ static struct miscdevice op_device = {
 
 module_misc_device(op_device);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("The 1Project ID24 v0.5 experimental computation-on-demand memory");
+MODULE_VERSION("0.5.1");
+MODULE_DESCRIPTION("The 1Project ID24 v0.5.1 experimental computation-on-demand memory");
 

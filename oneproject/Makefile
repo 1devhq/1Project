@@ -2,6 +2,15 @@
 CC ?= cc
 CFLAGS ?= -O2 -Wall -Wextra -Werror -std=c11
 KDIR ?= /lib/modules/$(shell uname -r)/build
+# Match the configured kernel compiler, including CachyOS Clang/LTO builds.
+# Explicit LLVM= or CC= overrides remain available.
+ifeq ($(origin LLVM),undefined)
+ifeq ($(origin CC),default)
+ifneq ($(shell grep -sl '^CONFIG_CC_IS_CLANG=y$$' "$(KDIR)/include/config/auto.conf" "$(KDIR)/.config" 2>/dev/null),)
+KBUILD_TOOLCHAIN := LLVM=1
+endif
+endif
+endif
 BUILD := .build
 .PHONY: all test module integration clean
 all: test
@@ -22,12 +31,12 @@ test: $(BUILD)/recipe_test $(BUILD)/memory_test
 	$(BUILD)/kernel_v5_test --oracle-only
 	$(BUILD)/adaptive_v5_alloc_test
 module:
-	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" modules
+	$(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" $(KBUILD_TOOLCHAIN) modules
 integration: $(BUILD)/memory_test
 	$(BUILD)/memory_test
 clean:
 	rm -rf $(BUILD)
-	if [ -d "$(KDIR)" ]; then $(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" clean; fi
+	if [ -d "$(KDIR)" ]; then $(MAKE) -C "$(KDIR)" M="$(CURDIR)/kernel" $(KBUILD_TOOLCHAIN) clean; fi
 
 .PHONY: bench bench-kernel
 $(BUILD)/cache_test: tests/cache_test.c runtime/cache.c runtime/cache.h include/recipe.h | $(BUILD)
@@ -87,7 +96,7 @@ $(BUILD)/adaptive_v5_test: tests/adaptive_test.c runtime/adaptive_v5.c runtime/a
 $(BUILD)/adaptive_v5_extra_test: tests/adaptive_v4_test.c runtime/adaptive_v5.c runtime/adaptive.h runtime/cache.h include/recipe.h include/recipe_v5.h | $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/adaptive_v4_test.c runtime/adaptive_v5.c
 $(BUILD)/kernel_v5_test: tests/kernel_v5_test.c include/recipe.h include/recipe_v5.h runtime/cache.h | $(BUILD)
-	$(CC) $(CFLAGS) -o $@ $<
+	$(CC) $(CFLAGS) -pthread -o $@ $<
 test: $(BUILD)/adaptive_v5_test $(BUILD)/adaptive_v5_extra_test $(BUILD)/kernel_v5_test
 .PHONY: bench-v5 integration-v5
 bench-v5: $(BUILD)/memory_bench $(BUILD)/memory_bench_v4 $(BUILD)/memory_bench_v5
